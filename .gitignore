@@ -1,0 +1,18 @@
+# competition data must never be redistributed
+data/
+**/images/
+*.tar
+*.zip
+*.jpg
+*.jpeg
+*.png
+# caches / outputs
+outputs/
+*.npy
+*.pkl
+__pycache__/
+*.pyc
+# secrets
+*.token
+.env
+kaggle.json

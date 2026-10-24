@@ -1,0 +1,810 @@
+
+##### CELL 0 [code] #####
+# This Python 3 environment comes with many helpful analytics libraries installed
+# It is defined by the kaggle/python Docker image: https://github.com/kaggle/docker-python
+# For example, here's several helpful packages to load
+
+import numpy as np # linear algebra
+import pandas as pd # data processing, CSV file I/O (e.g. pd.read_csv)
+
+# Input data files are available in the read-only "../input/" directory
+# For example, running this (by clicking run or pressing Shift+Enter) will list all files under the input directory
+
+import os
+for dirname, _, filenames in os.walk('/kaggle/input'):
+    for filename in filenames:
+        print(os.path.join(dirname, filename))
+
+# You can write up to 20GB to the current directory (/kaggle/working/) that gets preserved as output when you create a version using "Save & Run All" 
+# You can also write temporary files to /kaggle/temp/, but they won't be saved outside of the current session
+
+# Use the kagglehub client library to attach Kaggle resources like competitions, datasets, and models to your session
+# Learn more about kagglehub: https://github.com/Kaggle/kagglehub/blob/main/README.md
+
+import kagglehub
+# kagglehub.dataset_download('<owner>/<dataset-slug>')
+
+##### CELL 1 [code] #####
+import gc
+import glob
+import json
+import logging
+import os
+import re
+import sys
+import time
+import warnings
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+ 
+import numpy as np
+import pandas as pd
+ 
+warnings.filterwarnings("ignore")
+ 
+import matplotlib
+ 
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import sparse
+from scipy.stats import ks_2samp
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import KFold, StratifiedGroupKFold, StratifiedKFold
+from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
+ 
+try:
+    from PIL import Image, ImageFile, ImageOps
+ 
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+    PIL_OK = True
+except Exception:  
+    PIL_OK = False
+ 
+try:
+    import torch
+    from torch.utils.data import DataLoader, Dataset
+ 
+    TORCH_OK = True
+except Exception:  
+    TORCH_OK = False
+    Dataset = object  
+ 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S", force=True)
+log = logging.getLogger("baseline")
+sns.set_theme(style="whitegrid")
+ 
+ 
+# %% ------------------------------------------------------------------- config
+@dataclass
+class Config:
+    data_dir: str = "/kaggle/input/competitions/misconception-detection-in-k-12-student-math-workings"
+    work_dir: str = "/kaggle/working"
+    seed: int = 42
+    n_splits: int = 5
+    c_grid: Tuple[float, ...] = (0.25, 0.5, 1.0, 2.0)  # v1 got worse as C grew (2 > 8 > 32)
+    ablation_c: float = 1.0
+    ocr_path: str = "/kaggle/working/transcripts.jsonl"
+    ocr_glob: str = "/kaggle/input/**/transcripts*.jsonl"
+    max_word_features: int = 40000
+    max_char_features: int = 60000
+    img_size: int = 320
+    batch_size: int = 48
+    num_workers: int = 2
+    use_image_embeddings: bool = True
+    show_plots: bool = True
+    label_col: str = "root_code"
+    id_col_candidates: Tuple[str, ...] = ("trace_id", "id", "ID")
+    image_exts: Tuple[str, ...] = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+    id_stopwords: Tuple[str, ...] = (
+        "yang", "dan", "di", "dari", "untuk", "dengan", "adalah", "ini", "itu", "pada",
+        "tentukan", "hitunglah", "berapa", "jika", "maka", "sebuah", "atau", "dalam",
+    )
+ 
+ 
+CFG = Config()
+np.random.seed(CFG.seed)
+os.makedirs(CFG.work_dir, exist_ok=True)
+ 
+ 
+# ------------------------------------------------------------------ I/O helpers
+def resolve_data_dir(preferred: str) -> str:
+    """Return a directory that really contains train.csv, searching /kaggle/input if needed."""
+    if os.path.isfile(os.path.join(preferred, "train.csv")):
+        return preferred
+    hits = glob.glob("/kaggle/input/**/train.csv", recursive=True)
+    hits = [h for h in hits if os.path.isfile(os.path.join(os.path.dirname(h), "test.csv"))]
+    if hits:
+        found = os.path.dirname(sorted(hits, key=len)[0])
+        log.info("Configured data_dir not found; using %s", found)
+        return found
+    raise FileNotFoundError(
+        f"train.csv/test.csv not found under '{preferred}' or /kaggle/input. "
+        "Check that the competition data is attached to the notebook."
+    )
+ 
+ 
+def safe_read_csv(path: str, required: bool = True, **kw) -> Optional[pd.DataFrame]:
+    if not os.path.isfile(path):
+        if required:
+            raise FileNotFoundError(path)
+        log.warning("Optional file missing: %s", path)
+        return None
+    try:
+        return pd.read_csv(path, **kw)
+    except UnicodeDecodeError:
+        return pd.read_csv(path, encoding="latin-1", **kw)
+    except Exception as exc:
+        if required:
+            raise RuntimeError(f"Failed reading {path}: {exc}") from exc
+        log.warning("Could not read %s: %s", path, exc)
+        return None
+ 
+ 
+def show(name: str) -> None:
+    path = os.path.join(CFG.work_dir, f"eda_{name}.png")
+    try:
+        plt.tight_layout()
+        plt.savefig(path, dpi=110)
+    except Exception as exc:
+        log.warning("Could not save figure %s: %s", name, exc)
+    if CFG.show_plots:
+        plt.show()
+    plt.close("all")
+ 
+ 
+# %% ------------------------------------------------------------- load the data
+def load_all() -> Tuple[pd.DataFrame, pd.DataFrame, Optional[pd.DataFrame], Optional[pd.DataFrame], str]:
+    data_dir = resolve_data_dir(CFG.data_dir)
+    log.info("Files in data dir: %s", sorted(os.listdir(data_dir))[:30])
+    train = safe_read_csv(os.path.join(data_dir, "train.csv"), dtype=str, keep_default_na=False)
+    test = safe_read_csv(os.path.join(data_dir, "test.csv"), dtype=str, keep_default_na=False)
+   
+    unl_path = os.path.join(data_dir, "unlabelled.csv")
+    if not os.path.isfile(unl_path):
+        alt = os.path.join(data_dir, "unlabeled.csv")
+        unl_path = alt if os.path.isfile(alt) else unl_path
+    unl = safe_read_csv(unl_path, required=False, dtype=str, keep_default_na=False)
+    tax_path = os.path.join(data_dir, "taxonomy_v1.csv")
+    if not os.path.isfile(tax_path):  # v1 log: not at top level, so look in sub-folders
+        hits = glob.glob(os.path.join(data_dir, "**", "taxonomy*.csv"), recursive=True)
+        tax_path = hits[0] if hits else tax_path
+    tax = safe_read_csv(tax_path, required=False, dtype=str, keep_default_na=False)
+    log.info("train %s | test %s | unlabelled %s | taxonomy %s",
+             train.shape, test.shape, None if unl is None else unl.shape, None if tax is None else tax.shape)
+    return train, test, unl, tax, data_dir
+ 
+ 
+def detect_columns(train: pd.DataFrame, test: pd.DataFrame, data_dir: str) -> Dict[str, object]:
+    if CFG.label_col not in train.columns:
+        raise KeyError(f"Label column '{CFG.label_col}' not in train.csv. Columns: {list(train.columns)}")
+    id_col = next((c for c in CFG.id_col_candidates if c in train.columns and c in test.columns), None)
+    if id_col is None:
+        id_col = next(c for c in test.columns if c in train.columns)
+        log.warning("Falling back to '%s' as id column", id_col)
+ 
+    def looks_like_image(series: pd.Series) -> bool:
+        vals = series[series.astype(str).str.len() > 0].head(60).astype(str).str.lower()
+        return len(vals) > 0 and vals.str.endswith(CFG.image_exts).mean() > 0.5
+ 
+  
+    img_cols = [c for c in test.columns if c in train.columns and c != id_col and looks_like_image(test[c])]
+    image_col = "image_file" if "image_file" in img_cols else (img_cols[0] if img_cols else None)
+    qkey = "question_id" if "question_id" in test.columns and "question_id" in train.columns else None
+ 
+    
+    banned = {id_col, CFG.label_col, qkey, *img_cols}
+    text_cols = []
+    for c in test.columns:
+        if c in banned or c not in train.columns:
+            continue
+        mean_len = train[c].astype(str).str.len().mean()
+        if mean_len > 3 and train[c].nunique() > 1:
+            text_cols.append(c)
+    question_col = next((c for c in text_cols if "question" in c.lower()), text_cols[0] if text_cols else None)
+    only_train = [c for c in train.columns if c not in test.columns and c != CFG.label_col]
+    log.info("id=%s image=%s qkey=%s text=%s question=%s train-only=%s", id_col, image_col, qkey, text_cols, question_col, only_train)
+    return dict(id=id_col, image=image_col, qkey=qkey, qimg=[c for c in img_cols if c != image_col],
+                text=text_cols, question=question_col, train_only=only_train)
+ 
+ 
+# %% ---------------------------------------------------------------------- EDA
+def lang_is_indonesian(texts: pd.Series) -> pd.Series:
+    sw = set(CFG.id_stopwords)
+ 
+    def f(t: str) -> int:
+        toks = re.findall(r"[a-zA-Z]+", str(t).lower())
+        return int(sum(w in sw for w in toks) >= 2) if toks else 0
+ 
+    return texts.map(f)
+ 
+ 
+def iqr_outliers(s: pd.Series) -> int:
+    q1, q3 = s.quantile([0.25, 0.75])
+    iqr = q3 - q1
+    return int(((s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)).sum())
+ 
+ 
+def eda_overview(train, test, unl, cols, tax):
+    print("=" * 70, "\nOVERVIEW\n", "=" * 70)
+    for name, df in (("train", train), ("test", test), ("unlabelled", unl)):
+        if df is None:
+            continue
+        empty = (df.astype(str).apply(lambda s: s.str.strip().eq("")).mean() * 100).round(2)
+        print(f"\n[{name}] shape={df.shape}  duplicated rows={df.duplicated().sum()}  "
+              f"duplicated ids={df[cols['id']].duplicated().sum() if cols['id'] in df.columns else 'n/a'}")
+        print("empty-string % per column:\n", empty[empty > 0].to_string() if (empty > 0).any() else "none")
+    print("\nTrain-only columns (usable for analysis, not as test features):", cols["train_only"])
+    if tax is not None:
+        print(f"\nTaxonomy rows: {len(tax)}  columns: {list(tax.columns)}")
+        print(tax.head(8).to_string())
+    unseen = set(train[CFG.label_col]) - set(tax.iloc[:, 0]) - {"NONE"} if tax is not None else set()
+    if unseen:
+        print("Train labels not in taxonomy first column (check column order):", sorted(unseen)[:10])
+ 
+ 
+def eda_target(train):
+    y = train[CFG.label_col]
+    vc = y.value_counts()
+    print("\n" + "=" * 70, "\nTARGET\n", "=" * 70)
+    print(f"classes in train: {y.nunique()} | NONE share: {(y == 'NONE').mean():.3f} | "
+          f"max/min count ratio: {vc.max() / vc.min():.1f}")
+    print(f"classes with <5 samples: {(vc < 5).sum()} | <10 samples: {(vc < 10).sum()}")
+    print("Top 10:\n", vc.head(10).to_string())
+    fam = y.str.split("-").str[0]
+    fig, ax = plt.subplots(1, 3, figsize=(20, 5))
+    vc.head(35).plot.bar(ax=ax[0], color="steelblue")
+    ax[0].set_title("Top 35 root codes (train)")
+    fam.value_counts().plot.bar(ax=ax[1], color="darkorange")
+    ax[1].set_title("Code families (prefix)")
+    cum = vc.cumsum() / vc.sum()
+    ax[2].plot(range(1, len(cum) + 1), cum.values)
+    ax[2].set_title("Cumulative label coverage by class rank")
+    ax[2].set_xlabel("classes (most frequent first)")
+    show("target")
+    
+    top3 = vc.index[:3].tolist()
+    prior = np.mean([1.0 if t == top3[0] else 0.5 if t == top3[1] else 1 / 3 if t == top3[2] else 0.0 for t in y])
+    print(f"Majority-prior MAP@3 reference on train: {prior:.4f}")
+ 
+ 
+def eda_text(train, test, cols):
+    print("\n" + "=" * 70, "\nTEXT\n", "=" * 70)
+    tc = cols["text"]
+    if not tc:
+        print("No shared text columns.")
+        return
+    n = len(tc)
+    fig, axes = plt.subplots(1, n, figsize=(6 * n, 4), squeeze=False)
+    for ax, c in zip(axes[0], tc):
+        ltr, lte = train[c].astype(str).str.len(), test[c].astype(str).str.len()
+        sns.histplot(ltr.clip(upper=ltr.quantile(0.99)), ax=ax, color="steelblue", stat="density", label="train", bins=40)
+        sns.histplot(lte.clip(upper=lte.quantile(0.99)), ax=ax, color="darkorange", stat="density", label="test", bins=40)
+        ax.set_title(f"length of '{c}' (clipped at p99)")
+        ax.legend()
+        print(f"{c}: train mean len={ltr.mean():.0f}, test mean len={lte.mean():.0f}, "
+              f"outliers(IQR) train={iqr_outliers(ltr)}, test={iqr_outliers(lte)}")
+    show("text_lengths")
+ 
+    q = cols["question"]
+    k = cols["qkey"]
+    if k:
+        tr_q, te_q = set(train[k]), set(test[k])
+        overlap = np.mean([x in tr_q for x in test[k]])
+        print(f"\nDistinct questions: train={len(tr_q)}, test={len(te_q)}; "
+              f"share of test rows whose question appears in train: {overlap:.3f}")
+        per_q = train.groupby(k)[CFG.label_col].agg(lambda s: s.value_counts(normalize=True).iloc[0])
+        print(f"Mean share of the most common label within a question (train): {per_q.mean():.3f}"
+              f"  (inflated: median rows per question = {train.groupby(k).size().median():.0f})")
+    for c in ("final_answer_correct", "clean"):
+        if c in train.columns:
+            print(f"\n{c} vs NONE (train only, not available at test time):")
+            print(pd.crosstab(train[c], train[CFG.label_col].eq("NONE")).to_string())
+    if "misconceptions" in train.columns:
+        print("\nSample of 'misconceptions' column:", train["misconceptions"].head(3).tolist())
+ 
+    lang = lang_is_indonesian(train[q] if q else train[tc[0]])
+    tmp = pd.DataFrame({"lang_id": lang, "is_none": (train[CFG.label_col] == "NONE").astype(int)})
+    print("\nHeuristic language split (1 = Indonesian) and NONE rate:\n",
+          tmp.groupby("lang_id")["is_none"].agg(["count", "mean"]).to_string())
+ 
+ 
+# ---------------------------------------------------------------- image features
+def build_image_index(data_dir: str) -> Dict[str, str]:
+    index: Dict[str, str] = {}
+    for root, _, files in os.walk(data_dir):
+        for f in files:
+            if f.lower().endswith(CFG.image_exts):
+                p = os.path.join(root, f)
+                index.setdefault(f.lower(), p)
+                index.setdefault(os.path.splitext(f)[0].lower(), p)
+    log.info("Indexed %d image keys under %s", len(index), data_dir)
+    return index
+ 
+ 
+def resolve_paths(df: pd.DataFrame, cols: Dict[str, object], data_dir: str, index: Dict[str, str]) -> List[Optional[str]]:
+    img_col, id_col = cols["image"], cols["id"]
+    out: List[Optional[str]] = []
+    for i in range(len(df)):
+        keys = []
+        if img_col:
+            v = str(df[img_col].iloc[i]).strip()
+            keys += [v, os.path.basename(v), os.path.splitext(os.path.basename(v))[0]]
+        keys.append(str(df[id_col].iloc[i]).strip())
+        path = None
+        for k in keys:
+            if not k:
+                continue
+            cand = k if os.path.isabs(k) else os.path.join(data_dir, k)
+            if os.path.isfile(cand):
+                path = cand
+                break
+            hit = index.get(k.lower())
+            if hit:
+                path = hit
+                break
+        out.append(path)
+    found = sum(p is not None for p in out)
+    log.info("Resolved %d/%d image paths", found, len(out))
+    return out
+ 
+ 
+STAT_NAMES = ["img_w", "img_h", "img_aspect", "img_mean", "img_std", "img_ink", "img_sharp"]
+ 
+ 
+class ImageDS(Dataset):
+    def __init__(self, paths: List[Optional[str]], size: int):
+        self.paths, self.size = paths, size
+        self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+ 
+    def __len__(self):
+        return len(self.paths)
+ 
+    def __getitem__(self, i):
+        stats = np.full(len(STAT_NAMES), np.nan, dtype=np.float32)
+        arr = np.zeros((3, self.size, self.size), dtype=np.float32)
+        p = self.paths[i]
+        if p is not None:
+            try:
+                with Image.open(p) as im:
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                    w, h = im.size
+                    g = np.asarray(im.convert("L").resize((128, 128)), dtype=np.float32) / 255.0
+                    m, s = float(g.mean()), float(g.std())
+                    stats[:] = [w, h, w / max(h, 1), m, s, float((g < m - s).mean()),
+                                float(np.abs(np.diff(g, axis=1)).mean())]
+                    r = np.asarray(im.resize((self.size, self.size)), dtype=np.float32) / 255.0
+                    arr = ((r - self.mean) / self.std).transpose(2, 0, 1).astype(np.float32)
+            except Exception:
+                pass
+        return arr, stats
+ 
+ 
+def load_backbone():
+    if not (TORCH_OK and CFG.use_image_embeddings):
+        return None, None
+    try:
+        import torchvision
+ 
+        try:
+            weights = torchvision.models.ResNet50_Weights.IMAGENET1K_V2
+            model = torchvision.models.resnet50(weights=weights)
+        except Exception as exc:
+            log.warning("Pretrained weights unavailable (%s). Using handcrafted image statistics only.", exc)
+            return None, None
+        model.fc = torch.nn.Identity()
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = model.to(dev).eval()
+        if dev.type == "cuda" and torch.cuda.device_count() > 1:
+            model = torch.nn.DataParallel(model)
+        return model, dev
+    except Exception as exc:
+        log.warning("Backbone setup failed: %s", exc)
+        return None, None
+ 
+ 
+def extract_image_features(paths, tag, model, dev) -> Tuple[pd.DataFrame, Optional[np.ndarray]]:
+    stat_f = os.path.join(CFG.work_dir, f"imgstats_{tag}.npy")
+    emb_f = os.path.join(CFG.work_dir, f"imgemb_{tag}.npy")
+    if os.path.isfile(stat_f) and (model is None or os.path.isfile(emb_f)):
+        stats = np.load(stat_f)
+        emb = np.load(emb_f) if model is not None else None
+        if len(stats) == len(paths):
+            return pd.DataFrame(stats, columns=STAT_NAMES), emb
+    if not PIL_OK:
+        return pd.DataFrame(np.full((len(paths), len(STAT_NAMES)), np.nan), columns=STAT_NAMES), None
+    ds = ImageDS(paths, CFG.img_size)
+    if not TORCH_OK:  # no torch: statistics only, never crash
+        stats = np.stack([ds[i][1] for i in range(len(ds))])
+        return pd.DataFrame(stats, columns=STAT_NAMES), None
+    dl = DataLoader(ds, batch_size=CFG.batch_size, shuffle=False, num_workers=CFG.num_workers,
+                    pin_memory=bool(dev is not None and dev.type == "cuda"))
+    stats_l, emb_l = [], []
+    t0 = time.time()
+    with torch.no_grad():
+        for bi, (x, st) in enumerate(dl):
+            stats_l.append(st.numpy())
+            if model is not None:
+                with torch.autocast(device_type=dev.type, enabled=dev.type == "cuda"):
+                    e = model(x.to(dev, non_blocking=True))
+                emb_l.append(e.float().cpu().numpy().astype(np.float16))
+            if bi % 20 == 0:
+                log.info("[%s] batch %d/%d (%.0fs)", tag, bi + 1, len(dl), time.time() - t0)
+    stats = np.concatenate(stats_l)
+    emb = np.concatenate(emb_l) if emb_l else None
+    np.save(stat_f, stats)
+    if emb is not None:
+        np.save(emb_f, emb)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return pd.DataFrame(stats, columns=STAT_NAMES), emb
+ 
+ 
+def eda_images(train, train_stats):
+    print("\n" + "=" * 70, "\nIMAGES\n", "=" * 70)
+    ok = train_stats["img_w"].notna()
+    print(f"Readable train images: {ok.sum()}/{len(ok)}")
+    if ok.sum() == 0:
+        return
+    print(train_stats[ok].describe().round(3).to_string())
+    print("IQR outliers per stat:", {c: iqr_outliers(train_stats.loc[ok, c]) for c in STAT_NAMES})
+    d = train_stats.copy()
+    d["is_none"] = np.where(train[CFG.label_col] == "NONE", "NONE", "misconception")
+    fig, ax = plt.subplots(2, 4, figsize=(20, 8))
+    for a, c in zip(ax.ravel(), STAT_NAMES):
+        sns.boxplot(data=d[ok], x="is_none", y=c, ax=a)
+        a.set_title(c)
+    ax.ravel()[-1].axis("off")
+    show("image_stats_by_target")
+ 
+ 
+def eda_correlation(train, train_stats, text_feats):
+    df = pd.concat([train_stats.reset_index(drop=True), text_feats.reset_index(drop=True)], axis=1)
+    df["is_none"] = (train[CFG.label_col] == "NONE").astype(int).values
+    df = df.loc[:, df.nunique() > 1]
+    plt.figure(figsize=(1 + 0.6 * df.shape[1], 0.5 + 0.55 * df.shape[1]))
+    sns.heatmap(df.corr(), annot=True, fmt=".2f", cmap="coolwarm", center=0, annot_kws={"size": 7})
+    plt.title("Correlation of engineered numeric features and NONE flag")
+    show("correlation")
+    print("Correlation with is_none:\n", df.corr()["is_none"].drop("is_none").sort_values().round(3).to_string())
+ 
+ 
+def eda_drift(a: pd.DataFrame, b: pd.DataFrame, name: str):
+    rows = []
+    for c in a.columns:
+        x, y = a[c].dropna(), b[c].dropna()
+        if len(x) > 10 and len(y) > 10 and x.nunique() > 1:
+            rows.append((c, ks_2samp(x, y).statistic))
+    if rows:
+        print(f"\nTrain vs {name} KS statistics (higher = more drift):")
+        print(pd.DataFrame(rows, columns=["feature", "ks"]).sort_values("ks", ascending=False).round(3).to_string(index=False))
+ 
+ 
+# %% ------------------------------------------------------ feature engineering
+def combine_text(df: pd.DataFrame, cols: List[str]) -> pd.Series:
+    parts = [f"[{c}] " + df[c].astype(str).str.replace(r"\s+", " ", regex=True).str.strip() for c in cols]
+    return parts[0].str.cat(parts[1:], sep=" ") if len(parts) > 1 else parts[0]
+ 
+ 
+def numeric_text_features(df: pd.DataFrame, cols: List[str], question_col: Optional[str]) -> pd.DataFrame:
+    f = pd.DataFrame(index=df.index)
+    for c in cols:
+        s = df[c].astype(str)
+        f[f"len_{c}"] = s.str.len()
+        f[f"words_{c}"] = s.str.split().str.len().fillna(0)
+        f[f"digits_{c}"] = s.str.count(r"\d")
+    f["is_indonesian"] = lang_is_indonesian(df[question_col] if question_col else df[cols[0]]).values if cols else 0
+    return f.astype(np.float32)
+ 
+ 
+def load_transcripts() -> Dict[str, str]:
+    """trace_id -> VLM transcript, written by vlm_transcribe.py (resumable jsonl)."""
+    out: Dict[str, str] = {}
+    for p in [CFG.ocr_path] + glob.glob(CFG.ocr_glob, recursive=True):
+        if not os.path.isfile(p):
+            continue
+        with open(p, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                    out[str(d["trace_id"])] = str(d.get("text", ""))
+                except Exception:
+                    continue
+    log.info("Loaded %d transcripts", len(out))
+    return out
+ 
+ 
+def _norm(s: str) -> str:
+    return re.sub(r"[\s$\\{}]", "", str(s).lower()).replace(",", ".")
+ 
+ 
+def work_features(df: pd.DataFrame, texts: pd.Series) -> pd.DataFrame:
+    """Does the student's final line / anywhere contain the answer key? Strongest NONE-vs-error cue."""
+    ans = df["correct_answer"].map(_norm) if "correct_answer" in df.columns else pd.Series([""] * len(df), index=df.index)
+    work = texts.map(_norm)
+    last = texts.map(lambda t: _norm((str(t).strip().splitlines() or [""])[-1]))
+    f = pd.DataFrame(index=df.index)
+    f["ans_in_work"] = [float(a != "" and a in w) for a, w in zip(ans, work)]
+    f["ans_in_last"] = [float(a != "" and a in l) for a, l in zip(ans, last)]
+    f["ocr_lines"] = texts.map(lambda t: len([x for x in str(t).splitlines() if x.strip()]))
+    f["ocr_len"] = texts.str.len()
+    f["ocr_empty"] = (f["ocr_len"] == 0).astype(float)
+    return f.astype(np.float32)
+ 
+ 
+def _scaled(frame: pd.DataFrame, n_tr: int, weight: float) -> sparse.csr_matrix:
+    frame = frame.fillna(frame.iloc[:n_tr].median()).fillna(0)
+    Z = np.clip(StandardScaler().fit(frame.iloc[:n_tr]).transform(frame), -5, 5)
+    return sparse.csr_matrix((Z / np.sqrt(Z.shape[1]) * weight).astype(np.float32))
+ 
+ 
+def _tfidf(texts: pd.Series, n_tr: int, word_w: float, char_w: float, max_w: int, max_c: int, char_range=(2, 5)):
+    w = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=max_w, sublinear_tf=True,
+                        strip_accents="unicode", lowercase=True, dtype=np.float32)
+    c = TfidfVectorizer(analyzer="char_wb", ngram_range=char_range, min_df=3, max_features=max_c,
+                        sublinear_tf=True, lowercase=True, dtype=np.float32)
+    return sparse.hstack([w.fit_transform(texts) * word_w, c.fit_transform(texts) * char_w], format="csr")
+ 
+ 
+def build_blocks(train, test, cols, tr_stats, te_stats, tr_emb, te_emb, ocr) -> Tuple[Dict[str, sparse.csr_matrix], int]:
+    """Feature blocks kept separate so an ablation can show which ones help (v1 gave no such evidence)."""
+    n_tr = len(train)
+    text_cols = cols["text"]
+    if not text_cols:
+        raise RuntimeError("No text columns shared by train and test; cannot build features.")
+    shared = [c for c in test.columns if c in train.columns]
+    alld = pd.concat([train[shared], test[shared]], ignore_index=True)
+    blocks: Dict[str, sparse.csr_matrix] = {}
+ 
+    # q: question / key text + question identity (one-hot, not UUID char n-grams) + topic
+    qtext = combine_text(alld, text_cols)
+    cat_cols = [c for c in (cols["qkey"], "topic_name") if c and c in alld.columns]
+    parts = [_tfidf(qtext, n_tr, 0.8, 0.6, CFG.max_word_features, CFG.max_char_features)]
+    if cat_cols:
+        ohe = OneHotEncoder(handle_unknown="ignore", min_frequency=1, dtype=np.float32)
+        parts.append(ohe.fit_transform(alld[cat_cols].astype(str)) * 0.7)
+    num = numeric_text_features(alld, text_cols, cols["question"]).reset_index(drop=True)
+    for c in cols["qimg"]:
+        num[f"has_{c}"] = alld[c].astype(str).str.strip().ne("").astype(np.float32).values
+    parts.append(_scaled(num, n_tr, 0.5))
+    blocks["q"] = sparse.hstack(parts, format="csr")
+ 
+    # stat: photo statistics 
+    st = pd.concat([tr_stats, te_stats], ignore_index=True)
+    for c in ("img_w", "img_h"):
+        st[c] = np.log1p(st[c])
+    blocks["stat"] = _scaled(st, n_tr, 0.5)
+ 
+   
+    if tr_emb is not None and te_emb is not None:
+        E = np.nan_to_num(np.vstack([tr_emb, te_emb]).astype(np.float32))
+        E = np.clip(StandardScaler().fit(E[:n_tr]).transform(E), -6, 6) / np.sqrt(E.shape[1])
+        blocks["emb"] = sparse.csr_matrix(E.astype(np.float32))
+ 
+    
+    if ocr:
+        texts = alld[cols["id"]].map(lambda i: ocr.get(str(i), "")).astype(str)
+        coverage = float((texts.str.len() > 0).mean())
+        log.info("Transcript coverage: %.3f", coverage)
+        if coverage > 0.5:
+            wf = work_features(alld, texts)
+            blocks["ocr"] = sparse.hstack(
+                [_tfidf(texts, n_tr, 1.0, 0.6, 30000, 30000, (2, 4)), _scaled(wf, n_tr, 1.0)], format="csr")
+    for k, v in blocks.items():
+        log.info("block %-4s shape=%s", k, v.shape)
+    return blocks, n_tr
+ 
+ 
+def assemble(blocks: Dict[str, sparse.csr_matrix], names: List[str], n_tr: int):
+    X = sparse.hstack([blocks[n] for n in names], format="csr", dtype=np.float32)
+    return X[:n_tr], X[n_tr:]
+ 
+ 
+def oracle_check(train, cols, y, n_classes, folds) -> None:
+    """Ceiling for the transcript route: CV on the GROUND-TRUTH transcription (train only).
+    If this is far above the question-only score, reading the handwriting is worth the GPU hours."""
+    if "transcription_steps" not in train.columns:
+        return
+    texts = train["transcription_steps"].astype(str)
+    X = sparse.hstack([_tfidf(combine_text(train, cols["text"]), len(train), 0.8, 0.6, 20000, 20000),
+                       _tfidf(texts, len(train), 1.0, 0.6, 30000, 30000, (2, 4)),
+                       _scaled(work_features(train, texts), len(train), 1.0)], format="csr")
+    _, _, s = run_cv(X, X[:5], y, n_classes, folds, CFG.ablation_c)
+    print(f"\nORACLE (true transcription + question) OOF MAP@3 = {s:.4f}")
+ 
+ 
+# %% ------------------------------------------------------------ metric & model
+def map_at_3(y_true: np.ndarray, proba: np.ndarray) -> float:
+    top3 = np.argsort(-proba, axis=1)[:, :3]
+    hit = top3 == y_true[:, None]
+    weights = np.array([1.0, 1 / 2, 1 / 3])
+    return float((hit * weights).sum(axis=1).mean())
+ 
+ 
+def make_folds(y: np.ndarray, groups: Optional[np.ndarray]) -> List[Tuple[np.ndarray, np.ndarray]]:
+    n = len(y)
+    min_count = np.bincount(y).min()
+    k = CFG.n_splits
+    try:
+        if groups is not None and len(np.unique(groups)) >= k * 3:
+            return list(StratifiedGroupKFold(k, shuffle=True, random_state=CFG.seed).split(np.zeros(n), y, groups))
+        if min_count >= k:
+            return list(StratifiedKFold(k, shuffle=True, random_state=CFG.seed).split(np.zeros(n), y))
+    except Exception as exc:
+        log.warning("Stratified split failed (%s); using plain KFold", exc)
+    # Rare classes: stratify on a coarse label (rare classes pooled) instead of crashing.
+    coarse = np.where(np.bincount(y)[y] >= k, y, -1)
+    try:
+        return list(StratifiedKFold(k, shuffle=True, random_state=CFG.seed).split(np.zeros(n), coarse))
+    except Exception:
+        return list(KFold(k, shuffle=True, random_state=CFG.seed).split(np.zeros(n)))
+ 
+ 
+def run_cv(X, Xte, y, n_classes, folds, C):
+    oof = np.zeros((X.shape[0], n_classes), dtype=np.float32)
+    te = np.zeros((Xte.shape[0], n_classes), dtype=np.float32)
+    for fi, (tr, va) in enumerate(folds):
+        clf = LogisticRegression(C=C, max_iter=250, tol=1e-3, solver="lbfgs")
+        clf.fit(X[tr], y[tr])
+        cols_ = clf.classes_
+        p_va = clf.predict_proba(X[va])
+        p_te = clf.predict_proba(Xte)
+        oof[np.ix_(va, cols_)] = p_va
+        te[:, cols_] += p_te / len(folds)
+        log.info("C=%g fold %d/%d MAP@3=%.4f", C, fi + 1, len(folds), map_at_3(y[va], oof[va]))
+    return oof, te, map_at_3(y, oof)
+ 
+ 
+# %% ---------------------------------------------------------------- submission
+def write_submission(test, id_col, proba, le: LabelEncoder, path: str):
+    top3 = np.argsort(-proba, axis=1)[:, :3]
+    codes = le.inverse_transform(top3.ravel()).reshape(top3.shape)
+    sub = pd.DataFrame({"trace_id": test[id_col].values, "root_code": [" ".join(r) for r in codes]})
+    sub.columns = ["trace_id", "root_code"]
+    sub.to_csv(path, index=False)
+    chk = pd.read_csv(path, dtype=str)
+    assert list(chk.columns) == ["trace_id", "root_code"], "bad header"
+    assert len(chk) == len(test) and chk["trace_id"].is_unique, "row count / id mismatch"
+    assert chk["root_code"].str.split().str.len().between(1, 3).all(), "each row needs 1-3 codes"
+    log.info("Wrote %s with %d rows", path, len(chk))
+    print(chk.head().to_string(index=False))
+ 
+ 
+# %% ----------------------------------------------------------------------- main
+def main():
+    t0 = time.time()
+    train, test, unl, tax, data_dir = load_all()
+    train = train.drop_duplicates().reset_index(drop=True)
+    cols = detect_columns(train, test, data_dir)
+    train[CFG.label_col] = train[CFG.label_col].astype(str).str.strip()
+    train = train[train[CFG.label_col].ne("")].reset_index(drop=True)
+    if tax is not None and len(tax):
+        valid = set(tax.iloc[:, 0]) | {"NONE"}
+        bad = (~train[CFG.label_col].isin(valid)).sum()
+        if bad:
+            log.warning("%d train rows have labels outside taxonomy (kept as-is)", bad)
+ 
+    eda_overview(train, test, unl, cols, tax)
+    eda_target(train)
+    eda_text(train, test, cols)
+ 
+    # ---- images
+    index = build_image_index(data_dir)
+    tr_paths = resolve_paths(train, cols, data_dir, index)
+    te_paths = resolve_paths(test, cols, data_dir, index)
+    if sum(p is not None for p in tr_paths) == 0:
+        log.warning("No train images found: model will use text features only.")
+    model, dev = load_backbone()
+    tr_stats, tr_emb = extract_image_features(tr_paths, "train", model, dev)
+    te_stats, te_emb = extract_image_features(te_paths, "test", model, dev)
+    if model is not None:
+        del model
+        gc.collect()
+        if TORCH_OK and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if tr_emb is None or te_emb is None or np.isnan(tr_emb.astype(np.float32)).all():
+        tr_emb = te_emb = None
+    eda_images(train, tr_stats)
+    eda_drift(tr_stats, te_stats, "test")
+ 
+    # ---- features 
+    ocr = load_transcripts()
+    if not ocr:
+        log.warning("No transcripts found. Run vlm_transcribe.py first: without it the model never sees "
+                    "what the student wrote and stays close to the class prior.")
+    blocks, n_tr = build_blocks(train, test, cols, tr_stats, te_stats, tr_emb, te_emb, ocr)
+    eda_correlation(train, tr_stats, numeric_text_features(train, cols["text"], cols["question"]))
+ 
+    # ---- target, folds
+    le = LabelEncoder().fit(train[CFG.label_col])
+    y = le.transform(train[CFG.label_col])
+    n_classes = len(le.classes_)
+    groups = None
+    if cols["qkey"]:
+        seen = set(train[cols["qkey"]])
+        overlap = np.mean([q in seen for q in test[cols["qkey"]]])
+        if overlap < 0.5:
+            groups = pd.factorize(train[cols["qkey"]])[0]
+            log.info("Test questions mostly unseen in train (overlap=%.2f): using grouped CV", overlap)
+    folds = make_folds(y, groups)
+ 
+    try:
+        oracle_check(train, cols, y, n_classes, folds)
+    except Exception as exc:
+        log.warning("Oracle check failed: %s", exc)
+ 
+    
+    extras = [b for b in ("stat", "emb", "ocr") if b in blocks]
+    configs = [["q"]] + [["q", b] for b in extras]
+    if "ocr" in blocks:
+        configs += [["q", "ocr", b] for b in extras if b != "ocr"]
+    if len(extras) > 1:
+        configs.append(["q"] + extras)
+    configs = list({frozenset(c): c for c in configs}.values())  
+    results = []
+    for names in configs:
+        try:
+            X, Xte = assemble(blocks, names, n_tr)
+            oof, te_p, s = run_cv(X, Xte, y, n_classes, folds, CFG.ablation_c)
+        except Exception as exc:
+            log.warning("config %s failed: %s", names, exc)
+            continue
+        results.append((s, names, oof, te_p))
+        print(f"ABLATION {'+'.join(names):<22} OOF MAP@3 = {s:.4f}")
+        gc.collect()
+ 
+    # ---- tune C on the winning config
+    best = (-1.0, None, None, None)
+    if results:
+        s0, names, oof0, te0 = max(results, key=lambda r: r[0])
+        best = (s0, CFG.ablation_c, oof0, te0)
+        X, Xte = assemble(blocks, names, n_tr)
+        for C in CFG.c_grid:
+            if C == CFG.ablation_c:
+                continue
+            try:
+                oof, te_p, s = run_cv(X, Xte, y, n_classes, folds, C)
+            except Exception as exc:
+                log.warning("C=%g failed: %s", C, exc)
+                continue
+            print(f"TUNE {'+'.join(names)} C={C:g} OOF MAP@3 = {s:.4f}")
+            if s > best[0]:
+                best = (s, C, oof, te_p)
+            gc.collect()
+        print(f"Selected blocks: {'+'.join(names)}")
+ 
+    if best[1] is None:
+        log.warning("All model fits failed; falling back to class-prior ranking.")
+        prior = np.bincount(y, minlength=n_classes) / len(y)
+        te_p = np.tile(prior, (len(test), 1))
+        oof = np.tile(prior, (len(y), 1))
+        best = (map_at_3(y, oof), None, oof, te_p)
+ 
+    score, C, oof, te_p = best
+    print("\n" + "=" * 70, f"\nFINAL CV  C={C}  OOF MAP@3={score:.4f}\n", "=" * 70)
+    pred1 = oof.argmax(1)
+    none_id = le.transform(["NONE"])[0] if "NONE" in le.classes_ else -1
+    print(f"Top-1 accuracy: {(pred1 == y).mean():.4f}")
+    if none_id >= 0:
+        is_none, p_none = y == none_id, pred1 == none_id
+        tp = (is_none & p_none).sum()
+        print(f"NONE precision={tp / max(p_none.sum(), 1):.3f}  recall={tp / max(is_none.sum(), 1):.3f}")
+ 
+    #  accuracy plot
+    fam = pd.Series(le.classes_[y]).str.split("-").str[0]
+    fam_acc = pd.DataFrame({"fam": fam, "ok": pred1 == y}).groupby("fam")["ok"].agg(["mean", "count"])
+    fam_acc["mean"].sort_values().plot.barh(figsize=(7, 6), color="seagreen", title="OOF top-1 accuracy by code family")
+    show("family_accuracy")
+ 
+    write_submission(test, cols["id"], te_p, le, os.path.join(CFG.work_dir, "submission.csv"))
+    log.info("Done in %.1f min", (time.time() - t0) / 60)
+ 
+ 
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log.exception("Pipeline failed")
+        raise
+ 

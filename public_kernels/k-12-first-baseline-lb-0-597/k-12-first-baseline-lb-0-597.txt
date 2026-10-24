@@ -1,0 +1,877 @@
+
+##### CELL 0 [markdown] #####
+# Baseline – Misconception Detection in K-12 Student Math Workings
+
+Two-stage pipeline that runs on Kaggle:
+
+1. **Per-question prior** (CPU, a few seconds): every question in the test set also appears in train, so we estimate
+   `P(root_code | question_id)` and smooth it towards `P(code | topic)` and the global `P(code)`.
+2. **Handwriting reading with a VLM** (Qwen3.5-9B by default, zero-shot) → transcription in `L1 | ...` format, then
+   **text classification** (TF-IDF + Logistic Regression) + a "does the final answer match the key" feature,
+   and a **prior on (question, student's final answer)**: the same wrong answer to the same question usually comes from the
+   same misconception.
+3. **Blend** the probabilities of all sources, with weights tuned for MAP@3 on out-of-fold predictions.
+4. **LLM rerank** (optional, `RERANK = True`): Qwen3.5 sees the image, the transcription and the descriptions of the
+   blend's top-`RERANK_K` codes and picks one; its letter log-probabilities are mixed into the blend with a weight tuned on
+   the train out-of-fold predictions (weight 0 = rerank ignored), then the top 3 are written.
+
+Set `RUN_OCR = False` to run stage 1 only (fast submission to check the format).
+
+### Setup for Qwen3.5-9B
+- **Add Input → Models**: [shelterw/qwen3.5 – Transformers / qwen3.5-9b](https://www.kaggle.com/models/shelterw/qwen3.5/Transformers/qwen3.5-9b)
+  (full copy of [`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B), ~19 GB in bf16). The notebook finds it under `/kaggle/input` automatically.
+- **Accelerator: GPU T4 ×2** – the fp16 weights do not fit a single 16 GB card; vLLM splits them with tensor parallelism.
+  P100 is not supported by vLLM (needs compute capability ≥ 7.5); there use `OCR_BACKEND = "hf"` with `LOAD_4BIT = True`.
+- **Internet on** – the setup cell installs `vllm` (it pins its own `torch` / `transformers`, a few minutes).
+  To run offline, attach a folder of wheels made with `pip download vllm==0.31.0 -d wheels` (e.g. another notebook's output);
+  the setup cell finds `vllm-*.whl` under `/kaggle/input` and installs from it.
+- **Smoke test first**: `OCR_LIMIT = 40` prints s/img, the ETA and how many outputs hit `MAX_NEW_TOK`.
+- Set `VLM_CHOICE = "qwen2.5-vl-3b"` to go back to the previous model. OCR caches are stored per model, so results never mix.
+- **Reuse earlier results**: attach a previous version's output (Add Input → Notebooks) – every `ocr_*.csv` / `llm_*.csv`
+  cache found under `/kaggle/input` is merged into `/kaggle/working`, so only missing rows are recomputed.
+
+### Workflow
+
+```mermaid
+flowchart LR
+    D[(train.csv / test.csv<br/>taxonomy_v1.csv<br/>images)] --> P1[Stage 1: hierarchical prior<br/>question → topic → global]
+    D --> O[Stage 2a: VLM OCR - Qwen3.5-9B on vLLM<br/>zero-shot, cached CSV per model]
+    O --> Q[OCR quality check<br/>vs gold transcription]
+    O --> F[Stage 2b: features<br/>TF-IDF word+char, answer match, grade]
+    F --> LR[Logistic Regression<br/>5-fold OOF]
+    O --> QA[Stage 2c: prior on question +<br/>student's final answer]
+    QA --> B
+    P1 --> B[Blend weights<br/>grid search on OOF MAP@3]
+    LR --> B
+    B --> R[Stage 3: LLM rerank of top-K codes<br/>Qwen3.5 letter log-probs, weight tuned on OOF]
+    R --> S[/submission.csv<br/>top-3 root_code/]
+    P1 -. "RUN_OCR = False" .-> S
+```
+
+The cell below renders the same diagram with matplotlib (Kaggle's notebook viewer does not render Mermaid).
+
+##### CELL 1 [code] #####
+# Workflow diagram (pure matplotlib, renders anywhere)
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
+
+def draw_workflow():
+    fig, ax = plt.subplots(figsize=(14, 6)); ax.set_xlim(0, 14); ax.set_ylim(0, 6.1); ax.axis("off")
+    boxes = {
+        "data":  (0.2, 2.1, "Data\ntrain / test csv\ntaxonomy, images", "#e8e8e8"),
+        "prior": (3.0, 3.6, "Stage 1\nHierarchical prior\nquestion→topic→global", "#cfe2ff"),
+        "ocr":   (3.0, 1.9, "Stage 2a\nVLM OCR (Qwen3.5-9B)\nvLLM, cached", "#ffe5b4"),
+        "cer":   (3.0, 0.2, "OCR check\n1 − similarity\nvs gold transcription", "#f5f5f5"),
+        "feat":  (5.8, 1.9, "Stage 2b/2c\nTF-IDF + answer match\n+ (question, answer) prior", "#ffe5b4"),
+        "lr":    (8.4, 1.9, "Logistic Regression\n5-fold OOF", "#ffe5b4"),
+        "blend": (8.4, 3.6, "Blend\nweights tuned\non OOF MAP@3", "#d4edda"),
+        "rerank":(11.3, 3.6, "Stage 3\nLLM rerank top-K\n(Qwen3.5 log-probs)", "#e2d9f3"),
+        "sub":   (11.3, 1.9, "submission.csv\ntop-3 root_code", "#d4edda"),
+    }
+    W, H = 2.3, 1.2
+    for x, y, t, c in boxes.values():
+        ax.add_patch(FancyBboxPatch((x, y), W, H, boxstyle="round,pad=0.05", fc=c, ec="#555"))
+        ax.text(x + W / 2, y + H / 2, t, ha="center", va="center", fontsize=9)
+    def arrow(a, b, style="-", label=None):
+        xa, ya = boxes[a][0], boxes[a][1]; xb, yb = boxes[b][0], boxes[b][1]
+        if abs(ya - yb) < 1e-6 or xb > xa + 0.1:
+            p, q = (xa + W, ya + H / 2), (xb, yb + H / 2)
+        else:
+            p, q = ((xa + W / 2, ya) if yb < ya else (xa + W / 2, ya + H)), ((xb + W / 2, yb + H) if yb < ya else (xb + W / 2, yb))
+        ax.annotate("", xy=q, xytext=p, arrowprops=dict(arrowstyle="->", lw=1.4, ls=style, color="#333"))
+        if label: ax.text((p[0] + q[0]) / 2, (p[1] + q[1]) / 2 + 0.12, label, fontsize=8, ha="center", color="#666")
+    arrow("data", "prior"); arrow("data", "ocr"); arrow("ocr", "cer"); arrow("ocr", "feat")
+    arrow("feat", "lr"); arrow("lr", "blend"); arrow("prior", "blend"); arrow("blend", "rerank"); arrow("rerank", "sub")
+    ax.text(7, 5.6, "RUN_OCR = False → prior-only submission  ·  RERANK = False → blend submission",
+            fontsize=8, color="#888", ha="center")
+    ax.set_title("Misconception baseline – workflow", fontsize=12)
+    plt.tight_layout(); plt.show()
+
+draw_workflow()
+
+##### CELL 2 [code] #####
+# ===================== CONFIG =====================
+RUN_OCR      = True    # run the VLM over test images (needs a GPU)
+OCR_TRAIN    = True    # also OCR train images so train/test share the same distribution (recommended)
+VLM_CHOICE   = "qwen3.5-9b"     # key of VLM_SOURCES below
+VLM_SOURCES  = {
+    # Kaggle input: https://www.kaggle.com/models/shelterw/qwen3.5/Transformers/qwen3.5-9b
+    "qwen3.5-9b":    {"model_type": "qwen3_5",    "hf_id": "Qwen/Qwen3.5-9B",             "multi_gpu": True},
+    # previous baseline, downloaded from the HF Hub
+    "qwen2.5-vl-3b": {"model_type": "qwen2_5_vl", "hf_id": "Qwen/Qwen2.5-VL-3B-Instruct", "multi_gpu": False},
+}
+OCR_BACKEND  = "vllm"  # "vllm" (continuous batching, tensor parallel) | "hf" (plain transformers generate)
+MIN_PIXELS   = 256 * 32 * 32
+MAX_PIXELS   = 768 * 768        # lower = faster, higher = more accurate reading
+MAX_NEW_TOK  = 384
+OCR_LIMIT    = None    # e.g. 40 to smoke-test the pipeline and read the throughput
+# vLLM backend
+VLLM_VERSION = "vllm==0.31.0"   # pip spec installed if vllm is missing (needs Internet)
+VLLM_TP      = None    # tensor-parallel size; None = all visible GPUs
+VLLM_MAX_SEQS = 32     # sequences decoded concurrently
+VLLM_MAX_LEN = 4096    # prompt (~1k tokens incl. image) + MAX_NEW_TOK
+VLLM_EAGER   = False   # True skips CUDA-graph capture (slower, use if engine start-up fails)
+OCR_CHUNK    = 128     # images per llm.generate call; cache is saved after each chunk
+# Stage 3 – LLM rerank (vLLM backend only)
+RERANK       = True    # Qwen3.5 picks the root misconception among the blend's top-K codes
+RERANK_K     = 8       # candidates shown to the model (letters A..P, max 16); "auto" = smallest K in 8..16 whose
+RERANK_RECALL = 0.95   #   OOF recall@K (true code among the blend's top-K) reaches RERANK_RECALL
+# Experiment switches – defaults reproduce the LB 0.597 run (blend lr/q/topic + rerank top-8).
+USE_QA_PRIOR = False   # Stage 2c (question, student-answer) prior in the blend; LB dropped to 0.555 with it + K auto
+RERANK_IMAGE = True    # also show the photo (better diagnosis, ~2x slower than text-only)
+# HF backend
+LOAD_4BIT    = False   # True → bitsandbytes NF4, lets the 9B fit on one 16 GB GPU (slower, slightly less accurate)
+FAST_KERNELS = False   # True → pip install flash-linear-attention for Qwen3.5's linear-attention layers (untested on T4)
+BATCH_SIZE   = 2       # 9B split over 2×T4: keep small; 8 is fine for the 3B
+N_FOLDS      = 5
+SEED         = 42
+WORK_DIR     = "/kaggle/working"
+
+##### CELL 3 [code] #####
+# Locate the VLM weights and make sure the installed transformers supports the architecture.
+# Must run before anything imports transformers, otherwise an upgrade needs a kernel restart.
+import os, re, sys, glob, json, subprocess, importlib.util
+
+def find_local_model(model_type, root="/kaggle/input", max_depth=6):
+    for depth in range(1, max_depth + 1):
+        for cfg in sorted(glob.glob(os.path.join(root, *["*"] * depth, "config.json"))):
+            try:
+                if json.load(open(cfg)).get("model_type") == model_type:
+                    return os.path.dirname(cfg)
+            except Exception:
+                pass
+    return None
+
+VLM = VLM_SOURCES[VLM_CHOICE]
+VLM_ID = find_local_model(VLM["model_type"])
+if VLM_ID:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+else:
+    VLM_ID = VLM["hf_id"]
+    try:   # optional HF token from Kaggle Secrets (Add-ons → Secrets → HF_TOKEN) for faster downloads
+        from kaggle_secrets import UserSecretsClient
+        os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+    except Exception:
+        pass
+print(f"VLM [{VLM_CHOICE}] ->", VLM_ID)
+
+def pip(*pkgs):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs], check=True)
+
+if RUN_OCR and OCR_BACKEND == "vllm":
+    # vLLM needs compute capability >= 7.5 (T4 ok, P100 not) and runs fp16 on T4
+    gpus = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+                          capture_output=True, text=True).stdout.strip().splitlines()
+    print("GPUs:", gpus)
+    if not gpus or min(float(g.split(",")[-1]) for g in gpus) < 7.5:
+        raise RuntimeError("vLLM needs GPU T4 x2 (compute capability >= 7.5); switch accelerator or set OCR_BACKEND = 'hf'")
+    drv = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", subprocess.run(["nvidia-smi"], capture_output=True, text=True).stdout)
+    DRIVER_CUDA = (int(drv.group(1)), int(drv.group(2))) if drv else None
+    print("driver supports CUDA", DRIVER_CUDA)
+    if importlib.util.find_spec("vllm") is None:
+        # offline: a folder of wheels (pip download ...) attached as input; otherwise download (needs Internet)
+        whl = next((p for d in range(1, 7) for p in glob.glob("/kaggle/input/" + "*/" * d + "vllm-*.whl")), None)
+        if whl:
+            args = ["--no-index", "--find-links", os.path.dirname(whl), VLLM_VERSION]
+        elif DRIVER_CUDA and DRIVER_CUDA[0] < 13:   # PyPI vllm/torch target CUDA 13 -> use the +cu129 release build
+            v = VLLM_VERSION.split("==")[-1]
+            args = [f"https://github.com/vllm-project/vllm/releases/download/v{v}/vllm-{v}+cu129-cp38-abi3-manylinux_2_28_x86_64.whl",
+                    "--extra-index-url", "https://download.pytorch.org/whl/cu129"]
+        else:
+            args = [VLLM_VERSION]
+        print("installing vllm from", os.path.dirname(whl) if whl else args[0], "(takes a few minutes)")
+        pip(*args)
+    # Audio/video helpers built for another CUDA than the installed torch break `import vllm` / `import transformers`
+    # (torchaudio 2.11.0+cu128 kept from the Kaggle image -> CUDA mismatch; torchcodec from PyPI -> libnvrtc.so.13
+    # missing next to torch+cu129). Both libraries skip them when they are absent, and OCR never uses them.
+    for mod in ["torchaudio", "torchcodec"]:
+        if importlib.util.find_spec(mod) is None: continue
+        r = subprocess.run([sys.executable, "-c", f"import {mod}"], capture_output=True, text=True)
+        if r.returncode:
+            print(f"removing broken {mod}:", (r.stderr.strip().splitlines() or ["?"])[-1][:160])
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", mod], check=True)
+    import torch, vllm, transformers
+    print("vllm", vllm.__version__, "| transformers", transformers.__version__, "| torch", torch.__version__,
+          "built for CUDA", torch.version.cuda)
+    # CUDA minor-version compatibility: a 12.x driver runs any 12.x build, but not a 13.x one
+    if DRIVER_CUDA and torch.version.cuda and DRIVER_CUDA[0] < int(torch.version.cuda.split(".")[0]):
+        raise RuntimeError(f"NVIDIA driver supports CUDA {DRIVER_CUDA} but torch was built for CUDA {torch.version.cuda}: "
+                           "rebuild the wheel folder with the +cu129 vLLM build")
+elif RUN_OCR:
+    spec = importlib.util.find_spec("transformers")
+    if not (spec and os.path.isdir(os.path.join(os.path.dirname(spec.origin), "models", VLM["model_type"]))):
+        print(f"installed transformers has no '{VLM['model_type']}' – upgrading (needs Internet)")
+        pip("transformers", "accelerate")
+    if LOAD_4BIT: pip("bitsandbytes")
+    if FAST_KERNELS and VLM["model_type"] == "qwen3_5": pip("flash-linear-attention")
+    import transformers; print("transformers", transformers.__version__)
+
+##### CELL 4 [code] #####
+import os, re, json, glob, math, time, random
+import numpy as np, pandas as pd
+from collections import Counter, defaultdict
+
+random.seed(SEED); np.random.seed(SEED)
+
+def find_data_dir():
+    cands = glob.glob("/kaggle/input/**/train.csv", recursive=True)
+    cands = [c for c in cands if os.path.exists(os.path.join(os.path.dirname(c), "taxonomy_v1.csv"))]
+    if not cands:
+        raise FileNotFoundError("train.csv not found – add the competition data to the notebook")
+    return os.path.dirname(cands[0])
+
+DATA_DIR = find_data_dir()
+print("DATA_DIR:", DATA_DIR)
+train = pd.read_csv(f"{DATA_DIR}/train.csv")
+test  = pd.read_csv(f"{DATA_DIR}/test.csv")
+tax   = pd.read_csv(f"{DATA_DIR}/taxonomy_v1.csv")
+sub   = pd.read_csv(f"{DATA_DIR}/sample_submission.csv")
+print(train.shape, test.shape, tax.shape)
+
+##### CELL 5 [markdown] #####
+## 1. Quick EDA
+
+##### CELL 6 [code] #####
+print(train["root_code"].value_counts().head(15))
+print("\nNumber of codes:", train["root_code"].nunique(), "| codes with a single sample:", (train["root_code"].value_counts()==1).sum())
+print("NONE share:", (train["root_code"]=="NONE").mean().round(3))
+print("Test questions seen in train:", test["question_id"].isin(train["question_id"]).mean().round(3))
+display(tax.head())
+r = train.iloc[0]
+print("\nQUESTION:", r["question_text"][:300]); print("KEY:", r["correct_answer"])
+print("TRANSCRIPTION:\n", str(r["transcription_steps"])[:600]); print("ROOT:", r["root_code"])
+
+##### CELL 7 [markdown] #####
+## 2. MAP@3 metric and helpers
+
+##### CELL 8 [code] #####
+def map3(y_true, top3):
+    s = 0.0
+    for t, preds in zip(y_true, top3):
+        seen = []
+        for k, p in enumerate(preds[:3]):
+            if p in seen: continue
+            seen.append(p)
+            if p == t: s += 1.0 / (k + 1); break
+    return s / len(y_true)
+
+CLASSES = sorted(train["root_code"].unique())
+C2I = {c: i for i, c in enumerate(CLASSES)}
+K = len(CLASSES)
+y_all = train["root_code"].map(C2I).values
+
+def top3_from_proba(P):
+    idx = np.argsort(-P, axis=1)[:, :3]
+    return [[CLASSES[j] for j in row] for row in idx]
+
+##### CELL 9 [markdown] #####
+## 3. Stage 1 – Hierarchical prior: question → topic → global
+
+`p(c|q) = (n_qc + a·p(c|topic)) / (n_q + a)`, `p(c|topic) = (n_tc + b·p(c)) / (n_t + b)`.
+
+This is additive (Dirichlet) smoothing towards the parent level, the same idea as hierarchical target encoding
+(Micci-Barreca, 2001). The pseudo-counts `a, b` are chosen by CV.
+
+##### CELL 10 [code] #####
+def fit_priors(df, a=2.0, b=5.0):
+    g = np.bincount(df["root_code"].map(C2I), minlength=K).astype(float) + 0.5
+    g /= g.sum()
+    topic, ques = {}, {}
+    for t, d in df.groupby("topic_name"):
+        n = np.bincount(d["root_code"].map(C2I), minlength=K)
+        topic[t] = (n + b * g) / (n.sum() + b)
+    for q, d in df.groupby("question_id"):
+        n = np.bincount(d["root_code"].map(C2I), minlength=K)
+        pt = topic.get(d["topic_name"].iloc[0], g)
+        ques[q] = (n + a * pt) / (n.sum() + a)
+    return g, topic, ques
+
+def predict_priors(df, priors):
+    g, topic, ques = priors
+    PQ = np.zeros((len(df), K)); PT = np.zeros((len(df), K))
+    for i, (q, t) in enumerate(zip(df["question_id"], df["topic_name"])):
+        PT[i] = topic.get(t, g)
+        PQ[i] = ques.get(q, PT[i])
+    return PQ, PT
+
+from sklearn.model_selection import KFold
+kf = KFold(N_FOLDS, shuffle=True, random_state=SEED)
+FOLDS = list(kf.split(train))
+
+best = None
+for a in [0.5, 1, 2, 4, 8]:
+    for b in [1, 3, 10]:
+        oof = np.zeros((len(train), K))
+        for tr, va in FOLDS:
+            pr = fit_priors(train.iloc[tr], a, b)
+            oof[va] = predict_priors(train.iloc[va], pr)[0]
+        sc = map3(train["root_code"].values, top3_from_proba(oof))
+        if best is None or sc > best[0]: best = (sc, a, b)
+print("Prior CV MAP@3 = %.4f  (a=%s, b=%s)" % best)
+PRIOR_A, PRIOR_B = best[1], best[2]
+print("Baseline all-NONE:", map3(train["root_code"].values, [["NONE"]]*len(train)))
+
+##### CELL 11 [code] #####
+# Safe submission from stage 1 right away (overwritten later if stage 2 runs)
+pr_full = fit_priors(train, PRIOR_A, PRIOR_B)
+PQ_te, PT_te = predict_priors(test, pr_full)
+def write_sub(P, path=f"{WORK_DIR}/submission.csv"):
+    out = pd.DataFrame({"trace_id": test["trace_id"],
+                        "root_code": [" ".join(x) for x in top3_from_proba(P)]})
+    out.to_csv(path, index=False); return out
+write_sub(PQ_te).head()
+
+##### CELL 12 [markdown] #####
+## 4. Stage 2a – Reading handwriting with a VLM (zero-shot)
+
+Two interchangeable backends, chosen with `OCR_BACKEND`:
+- **`vllm`** (default) – [vLLM](https://github.com/vllm-project/vllm) offline engine: continuous batching keeps ~`VLLM_MAX_SEQS`
+  images decoding at once and tensor parallelism uses both T4s. On T4 it runs fp16 with the Triton attention backend;
+  for Qwen3.5 the linear-attention (Gated DeltaNet) state is kept in fp32 (`mamba_ssm_cache_dtype`).
+- **`hf`** – plain `transformers` `generate`, small fixed batches. Slow, kept as a fallback.
+
+Images are EXIF-rotated and downscaled to at most `MAX_PIXELS` on load (JPEG draft decoding makes this cheap),
+so both backends see the same input. Results are cached to `/kaggle/working/ocr_{split}_{VLM_CHOICE}.csv` after every
+chunk / few batches and resumed on rerun. Caches found under `/kaggle/input` (e.g. a previous version's output
+attached as input) are merged in first, so a new session only computes the missing rows.
+
+Qwen3.5 thinks before answering by default, so the chat template is called with `enable_thinking=False`
+(see the [model card](https://huggingface.co/Qwen/Qwen3.5-9B)); any leftover `<think>` block is stripped.
+The first chunk prints the prompt length (text + visual tokens) and every chunk prints how many outputs hit
+`MAX_NEW_TOK` – a high share means the model is looping.
+
+##### CELL 13 [code] #####
+from PIL import Image, ImageOps
+from concurrent.futures import ThreadPoolExecutor
+
+def img_path(fname, split):
+    for p in [f"{DATA_DIR}/images/{split}/{fname}", f"{DATA_DIR}/images/{fname}", f"{DATA_DIR}/{fname}"]:
+        if os.path.exists(p): return p
+    hits = glob.glob(f"{DATA_DIR}/**/{os.path.basename(str(fname))}", recursive=True)
+    return hits[0] if hits else None
+
+def load_image(path):
+    if not path: return Image.new("RGB", (64, 64), "white")
+    im = Image.open(path)
+    s = math.sqrt(MAX_PIXELS / (im.width * im.height))
+    if s < 1: im.draft("RGB", (int(im.width * s), int(im.height * s)))   # fast JPEG downscale while decoding
+    im = ImageOps.exif_transpose(im).convert("RGB")                       # phone photos: honour EXIF rotation
+    s = math.sqrt(MAX_PIXELS / (im.width * im.height))
+    if s < 1: im = im.resize((max(32, int(im.width * s)), max(32, int(im.height * s))), Image.BICUBIC)
+    return im
+
+OCR_PROMPT = """You are transcribing a photo of an Indonesian K-12 student's handwritten maths working.
+The question was: {q}
+
+Transcribe ONLY what the student wrote, verbatim, line by line, top to bottom, in this format:
+L1 | ...
+L2 | ...
+Rules: keep the student's mistakes exactly as written (do NOT correct or solve anything); write maths in plain text or simple LaTeX;
+mark crossed-out text as [crossed out: ...]; write [unclear] for illegible parts. Output only the transcription."""
+
+def build_prompt(proc, r):
+    msg = [{"role": "user", "content": [{"type": "image"},
+            {"type": "text", "text": OCR_PROMPT.format(q=str(r.question_text)[:600])}]}]
+    return proc.apply_chat_template(msg, tokenize=False, add_generation_prompt=True,
+                                    enable_thinking=False)   # ignored by Qwen2.5-VL's template
+
+def clean_gen(s):
+    return re.sub(r"<think>.*?</think>", "", s, flags=re.S).replace("<think>", "").replace("</think>", "").strip()
+
+def load_processor():
+    from transformers import AutoProcessor
+    if VLM["model_type"] == "qwen2_5_vl":
+        proc = AutoProcessor.from_pretrained(VLM_ID, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS)
+    else:
+        proc = AutoProcessor.from_pretrained(VLM_ID)
+        ip = proc.image_processor
+        ip.size = {"shortest_edge": MIN_PIXELS, "longest_edge": MAX_PIXELS}
+        if hasattr(ip, "min_pixels"): ip.min_pixels, ip.max_pixels = MIN_PIXELS, MAX_PIXELS
+    proc.tokenizer.padding_side = "left"
+    return proc
+
+def progress(n, total, t0, extra=""):
+    el = time.time() - t0
+    print(f"  {n}/{total}  {el/60:.1f} min, {el/n:.2f} s/img, ETA {el/n*(total-n)/60:.1f} min {extra}", flush=True)
+
+# ---------- vLLM backend ----------
+def load_vllm():
+    from vllm import LLM
+    tp = VLLM_TP or len(subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.strip().splitlines())
+    extra = {"mamba_ssm_cache_dtype": "float32"} if VLM["model_type"] == "qwen3_5" else {}
+    llm = LLM(model=VLM_ID, dtype="half", tensor_parallel_size=tp, seed=SEED,
+              max_model_len=VLLM_MAX_LEN, max_num_seqs=VLLM_MAX_SEQS, gpu_memory_utilization=0.90,
+              enforce_eager=VLLM_EAGER, limit_mm_per_prompt={"image": 1, "video": 0},
+              mm_processor_kwargs={"min_pixels": MIN_PIXELS, "max_pixels": MAX_PIXELS}, **extra)
+    print("vLLM engine ready:", VLM_ID, "| TP", tp)
+    return llm, load_processor()
+
+def ocr_vllm(rows, split, done, save):
+    global _engine
+    from vllm import SamplingParams
+    if "_engine" not in globals(): _engine = load_vllm()
+    llm, proc = _engine
+    sp = SamplingParams(temperature=0.0, max_tokens=MAX_NEW_TOK, repetition_penalty=1.05, seed=SEED)
+    t0, n_cut = time.time(), 0
+    with ThreadPoolExecutor(8) as pool:
+        for i in range(0, len(rows), OCR_CHUNK):
+            chunk = rows[i:i+OCR_CHUNK]
+            imgs = list(pool.map(lambda r: load_image(img_path(r.image_file, split)), chunk))
+            reqs = [{"prompt": build_prompt(proc, r), "multi_modal_data": {"image": im}} for r, im in zip(chunk, imgs)]
+            outs = llm.generate(reqs, sp, use_tqdm=False)
+            if i == 0:
+                print("  prompt tokens (text + image), mean:", int(np.mean([len(o.prompt_token_ids) for o in outs])))
+            for r, o in zip(chunk, outs):
+                done[r.trace_id] = clean_gen(o.outputs[0].text)
+                n_cut += o.outputs[0].finish_reason == "length"
+            save()
+            progress(i + len(chunk), len(rows), t0, f"| hit MAX_NEW_TOK: {n_cut}")
+
+# ---------- HF transformers backend ----------
+def load_hf():
+    import torch, transformers
+    from transformers import AutoModelForImageTextToText
+    from packaging.version import Version
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16   # T4 / P100 → fp16
+    kw = {"dtype" if Version(transformers.__version__) >= Version("4.56") else "torch_dtype": dtype,
+          "attn_implementation": "sdpa",
+          "device_map": "auto" if VLM["multi_gpu"] and torch.cuda.device_count() > 1 and not LOAD_4BIT else "cuda:0"}
+    if LOAD_4BIT:
+        from transformers import BitsAndBytesConfig
+        kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                       bnb_4bit_compute_dtype=dtype, llm_int8_skip_modules=["visual", "lm_head"])
+    model = AutoModelForImageTextToText.from_pretrained(VLM_ID, **kw).eval()
+    print("loaded", VLM_ID, "| dtype", dtype, "| device map", kw["device_map"], "| 4bit", LOAD_4BIT)
+    return model, load_processor()
+
+def ocr_hf(rows, split, done, save):
+    global _engine
+    import torch
+    if "_engine" not in globals(): _engine = load_hf()
+    model, proc = _engine
+    t0 = time.time()
+    for i in range(0, len(rows), BATCH_SIZE):
+        batch = rows[i:i+BATCH_SIZE]
+        texts = [build_prompt(proc, r) for r in batch]
+        imgs = [load_image(img_path(r.image_file, split)) for r in batch]
+        inp = proc(text=texts, images=imgs, return_tensors="pt", padding=True).to(model.device)
+        if i == 0 and "image_grid_thw" in inp:
+            print("  visual tokens per image:", (inp["image_grid_thw"].prod(-1) // 4).tolist())
+        with torch.no_grad():
+            out = model.generate(**inp, max_new_tokens=MAX_NEW_TOK, do_sample=False, repetition_penalty=1.05,
+                                 temperature=None, top_p=None, top_k=None)
+        dec = proc.batch_decode(out[:, inp["input_ids"].shape[1]:], skip_special_tokens=True)
+        for r, d in zip(batch, dec): done[r.trace_id] = clean_gen(d)
+        if (i // BATCH_SIZE) % 5 == 0 or i + BATCH_SIZE >= len(rows):
+            save(); progress(i + len(batch), len(rows), t0)
+
+def restore_cache(name):
+    """Merge `name` from earlier runs attached as input into WORK_DIR (rows already in WORK_DIR win)."""
+    dst = f"{WORK_DIR}/{name}"
+    srcs = sorted({p for d in range(1, 7) for p in glob.glob("/kaggle/input/" + "*/" * d + name)})
+    if not srcs: return
+    parts = [pd.read_csv(p) for p in ([dst] if os.path.exists(dst) else []) + srcs]
+    merged = pd.concat(parts).drop_duplicates("trace_id", keep="first")
+    merged.to_csv(dst, index=False)
+    print(f"restored {name}: {len(merged)} rows from", srcs)
+
+def run_ocr(df, split, cache_path):
+    restore_cache(os.path.basename(cache_path))
+    done = {}
+    if os.path.exists(cache_path):
+        c = pd.read_csv(cache_path); done = dict(zip(c["trace_id"], c["ocr"].fillna("")))
+    todo = df[~df["trace_id"].isin(done)]
+    if OCR_LIMIT: todo = todo.head(OCR_LIMIT)
+    print(f"[{split}] backend={OCR_BACKEND} cached={len(done)} todo={len(todo)}")
+    save = lambda: pd.DataFrame({"trace_id": list(done), "ocr": list(done.values())}).to_csv(cache_path, index=False)
+    if len(todo):
+        (ocr_vllm if OCR_BACKEND == "vllm" else ocr_hf)(list(todo.itertuples(index=False)), split, done, save)
+    return df["trace_id"].map(done).fillna("")
+
+if RUN_OCR:
+    test["ocr"] = run_ocr(test, "test", f"{WORK_DIR}/ocr_test_{VLM_CHOICE}.csv")
+    if OCR_TRAIN:
+        train["ocr"] = run_ocr(train, "train", f"{WORK_DIR}/ocr_train_{VLM_CHOICE}.csv")
+    print(test["ocr"].iloc[0][:500])
+
+##### CELL 14 [markdown] #####
+## 4b. OCR quality check on train (vs. the gold transcription)
+A rough character error rate – if it is too high, increase `MAX_PIXELS` or try another `VLM_CHOICE`.
+Run this with `OCR_LIMIT = 100` for each model to compare them before spending a full session on OCR.
+
+##### CELL 15 [code] #####
+def cer(a, b):
+    a, b = str(a), str(b)
+    if not b: return 1.0
+    import difflib
+    return 1 - difflib.SequenceMatcher(None, a, b).ratio()
+if RUN_OCR and OCR_TRAIN:
+    s = train.sample(min(100, len(train)), random_state=0)
+    print("Mean (1 - similarity) OCR vs gold:", np.mean([cer(o, g) for o, g in zip(s["ocr"], s["transcription_steps"])]).round(3))
+
+##### CELL 16 [markdown] #####
+## 5. Stage 2b – Text features + "does the final answer match the key"
+
+##### CELL 17 [code] #####
+import ast, operator
+
+def strip_lines(t):
+    return "\n".join(re.sub(r"^\s*L\d+\s*\|\s*", "", l) for l in str(t).splitlines())
+
+def norm_ans(s):
+    s = str(s).lower()
+    s = re.sub(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\(left|right|text|mathrm|displaystyle|,|;|!)", "", s)
+    s = s.replace("\\times", "*").replace("\\cdot", "*").replace("×", "*").replace(":", "/")
+    s = re.sub(r"[\s\$\{\}\\]", "", s)
+    s = re.sub(r"^(jadi|jawab(an)?|maka|hasil(nya)?)", "", s)   # Indonesian "so / answer / then / result"
+    s = re.sub(r"^[a-z]\=", "", s)
+    s = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", s)   # 1.000 -> 1000 (Indonesian thousands)
+    s = s.replace(",", ".")
+    return s
+
+_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+def _arith(s):
+    # safe replacement for eval(): numbers and + - * / only. Keys such as "2(x+3)" made eval() emit
+    # "SyntaxWarning: 'int' object is not callable" for every row; they now simply return None
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)): return float(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+            return -ev(n.operand) if isinstance(n.op, ast.USub) else ev(n.operand)
+        if isinstance(n, ast.BinOp) and type(n.op) in _OPS: return _OPS[type(n.op)](ev(n.left), ev(n.right))
+        raise ValueError(s)
+    return ev(ast.parse(s, mode="eval").body)
+
+def to_num(s):
+    try:
+        if "/" in s and s.count("/") == 1:
+            a, b = s.split("/"); return _arith(a) / _arith(b)
+        return float(s)
+    except Exception:
+        return None
+
+def answer_feats(text, key):
+    lines = [l for l in strip_lines(text).splitlines() if l.strip()]
+    if not lines: return [0, 0, 1]
+    k = norm_ans(key)
+    tail = [norm_ans(l) for l in lines[-2:]]
+    match = int(bool(k) and any(k == t or t.endswith("=" + k) or t.endswith(k) for t in tail))
+    kn = to_num(k)
+    if not match and kn is not None:
+        nums = re.findall(r"-?\d+(?:\.\d+)?", tail[-1])
+        match = int(bool(nums) and abs(float(nums[-1]) - kn) < 1e-6)
+    return [match, min(len(lines), 30) / 30, 0]
+
+def make_text(df, col):
+    return (df["topic_name"].astype(str) + " || " + df["question_text"].astype(str).str[:400]
+            + " || KEY " + df["correct_answer"].astype(str) + " || " + df[col].astype(str).map(strip_lines))
+
+USE_TEXT = RUN_OCR
+if USE_TEXT:
+    tr_col = "ocr" if OCR_TRAIN else "transcription_steps"
+    train["_txt"] = make_text(train, tr_col)
+    test["_txt"]  = make_text(test, "ocr")
+    A_tr = np.array([answer_feats(t, k) for t, k in zip(train[tr_col], train["correct_answer"])], float)
+    A_te = np.array([answer_feats(t, k) for t, k in zip(test["ocr"], test["correct_answer"])], float)
+    print("answer-match rate train:", A_tr[:, 0].mean().round(3), "| test:", A_te[:, 0].mean().round(3))
+    fac = train["final_answer_correct"].astype(str).str.lower().isin(["true", "1"]).astype(int).values
+    print("agreement with final_answer_correct (train):", (A_tr[:, 0] == fac).mean().round(3))
+    # same rule on the gold transcription: low here too -> the matching rule misses; high -> OCR loses the answer
+    A_gold = np.array([answer_feats(t, k)[0] for t, k in zip(train["transcription_steps"], train["correct_answer"])])
+    print("final_answer_correct rate:", fac.mean().round(3), "| answer-match on gold transcription:", A_gold.mean().round(3),
+          "| agreement:", (A_gold == fac).mean().round(3))
+
+##### CELL 18 [code] #####
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from scipy.sparse import hstack, csr_matrix
+
+def build_X(fit_txt, txts, A, grades):
+    w = TfidfVectorizer(ngram_range=(1, 2), min_df=2, max_features=40000, sublinear_tf=True).fit(fit_txt)
+    c = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), min_df=3, max_features=80000, sublinear_tf=True).fit(fit_txt)
+    out = []
+    for t, a, g in zip(txts, A, grades):
+        G = np.eye(13)[np.clip(g.astype(int), 0, 12)]
+        out.append(hstack([w.transform(t), c.transform(t), csr_matrix(a * 3.0), csr_matrix(G)]).tocsr())
+    return out
+
+def fit_predict_lr(Xtr, ytr, Xva, C=4.0):
+    clf = LogisticRegression(C=C, max_iter=2000, class_weight=None)
+    clf.fit(Xtr, ytr)
+    P = np.zeros((Xva.shape[0], K)); P[:, clf.classes_] = clf.predict_proba(Xva)
+    return P
+
+if USE_TEXT:
+    fit_txt = pd.concat([train["_txt"], test["_txt"]])        # TF-IDF fitted unsupervised on train+test
+    X_tr, X_te = build_X(fit_txt, [train["_txt"], test["_txt"]], [A_tr, A_te],
+                         [train["grade"].values, test["grade"].values])
+    oof_lr, oof_q, oof_t = np.zeros((len(train), K)), np.zeros((len(train), K)), np.zeros((len(train), K))
+    for f, (tr, va) in enumerate(FOLDS):
+        oof_lr[va] = fit_predict_lr(X_tr[tr], y_all[tr], X_tr[va])
+        oof_q[va], oof_t[va] = predict_priors(train.iloc[va], fit_priors(train.iloc[tr], PRIOR_A, PRIOR_B))
+    yt = train["root_code"].values
+    print("CV MAP@3  LR text :", round(map3(yt, top3_from_proba(oof_lr)), 4))
+    print("CV MAP@3  Q-prior :", round(map3(yt, top3_from_proba(oof_q)), 4))
+
+##### CELL 19 [markdown] #####
+## 5c. Prior on (question, student's final answer)
+
+95.7% of the test questions also appear in train, and the same wrong answer to the same question is usually produced by
+the same misconception. The student's final answer is read from the transcription (last line, right-hand side of its
+last `=`, normalised like the key; numbers canonicalised), and
+
+`p(c | q, a) = (n_qac + λ·p(c | q)) / (n_qa + λ)`
+
+falls back to the question prior when the pair was never seen. Fitted inside the CV folds (OOF) like the other priors;
+`λ` is chosen by CV. Train answers come from the same OCR as test, so both sides see the same noise.
+
+##### CELL 20 [code] #####
+def student_answer(text):
+    lines = [l for l in strip_lines(text).splitlines() if l.strip()]
+    if not lines: return ""
+    a = norm_ans(lines[-1]).split("=")[-1].strip(".")
+    v = to_num(a)
+    return f"{v:.6g}" if v is not None else a[:30]
+
+def fit_qa(q_ids, ans, y):
+    cnt = {}
+    for q, a, c in zip(q_ids, ans, y):
+        if a: cnt.setdefault((q, a), np.zeros(K))[c] += 1
+    return cnt
+
+def predict_qa(q_ids, ans, cnt, P_q, lam):
+    P = P_q.copy()
+    for i, (q, a) in enumerate(zip(q_ids, ans)):
+        n = cnt.get((q, a))
+        if n is not None: P[i] = (n + lam * P_q[i]) / (n.sum() + lam)
+    return P
+
+if USE_TEXT and USE_QA_PRIOR:
+    ans_tr = np.array([student_answer(t) for t in train[tr_col]])
+    ans_te = np.array([student_answer(t) for t in test["ocr"]])
+    q_tr, q_te = train["question_id"].values, test["question_id"].values
+    print("answer found: train %.3f | test %.3f" % ((ans_tr != "").mean(), (ans_te != "").mean()))
+    print("examples:", list(zip(train["correct_answer"].astype(str).head(6), ans_tr[:6])))
+    best_qa = None
+    for lam in [0.5, 1, 2, 4, 8]:
+        oof = np.zeros((len(train), K))
+        for tr, va in FOLDS:
+            oof[va] = predict_qa(q_tr[va], ans_tr[va], fit_qa(q_tr[tr], ans_tr[tr], y_all[tr]), oof_q[va], lam)
+        sc = map3(yt, top3_from_proba(oof))
+        if best_qa is None or sc > best_qa[0]: best_qa = (sc, lam, oof)
+    QA_LAM, oof_qa = best_qa[1], best_qa[2]
+    cnt_full = fit_qa(q_tr, ans_tr, y_all)
+    PQA_te = predict_qa(q_te, ans_te, cnt_full, PQ_te, QA_LAM)
+    print("CV MAP@3  Q+answer prior: %.4f (lambda=%s) vs Q-prior %.4f | test rows with a (question, answer) seen in train: %.3f"
+          % (best_qa[0], QA_LAM, map3(yt, top3_from_proba(oof_q)), np.mean([(q, a) in cnt_full for q, a in zip(q_te, ans_te)])))
+
+##### CELL 21 [markdown] #####
+## 6. Blend & submission
+
+##### CELL 22 [code] #####
+def weight_grid(n, steps=10):
+    """All weight vectors of length n in multiples of 1/steps that sum to 1."""
+    if n == 1: yield (steps,); return
+    for i in range(steps + 1):
+        for rest in weight_grid(n - 1, steps - i): yield (i,) + rest
+
+if USE_TEXT:
+    comps = {"lr": (oof_lr, fit_predict_lr(X_tr, y_all, X_te)), "q": (oof_q, PQ_te),
+             "topic": (oof_t, PT_te)}                                         # name -> (train OOF, test)
+    if USE_QA_PRIOR: comps["q+ans"] = (oof_qa, PQA_te)
+    best = (-1, None)
+    for g in weight_grid(len(comps)):
+        w = np.array(g) / 10
+        sc = map3(yt, top3_from_proba(sum(wi * c[0] for wi, c in zip(w, comps.values()))))
+        if sc > best[0]: best = (sc, w)
+    W = {n: float(v) for n, v in zip(comps, best[1])}
+    P_oof = sum(W[n] * comps[n][0] for n in comps)
+    P_te = sum(W[n] * comps[n][1] for n in comps)
+    print("Blend CV MAP@3 = %.4f  weights %s" % (best[0], {n: round(v, 2) for n, v in W.items()}))
+    # recall@K: share of train rows whose true code is in the blend's OOF top-K = ceiling for a reranker over the top-K
+    rank = (np.argsort(-P_oof, axis=1) == y_all[:, None]).argmax(axis=1)
+    REC = {k: float((rank < k).mean()) for k in (1, 3, 5, 8, 10, 12, 14, 16)}
+    print("OOF recall@K:", {k: round(v, 3) for k, v in REC.items()})
+    FINAL_OOF = P_oof
+else:
+    P_te = PQ_te
+    FINAL_OOF = None
+FINAL_TE = P_te            # probabilities behind submission.csv (updated by the rerank below)
+
+out = write_sub(P_te)
+prior_top1 = pd.Series([t[0] for t in top3_from_proba(PQ_te)])
+print("submission.csv source:", "blend (" + ", ".join(f"{n}={v:.2f}" for n, v in W.items()) + ")" if USE_TEXT else "stage-1 prior only",
+      "| top-1 differs from prior-only on", f"{(out['root_code'].str.split().str[0] != prior_top1).mean():.1%}", "of rows")
+print(out.head()); print(out["root_code"].str.split().str[0].value_counts().head(10))
+assert len(out) == len(test) and out["trace_id"].is_unique
+
+##### CELL 23 [markdown] #####
+## 7. Stage 3 – LLM rerank of the top-K codes
+
+For every working, the blend's top-`RERANK_K` codes become lettered options (code + description from `taxonomy_v1.csv`,
+plus `NONE`). Qwen3.5 gets the photo (`RERANK_IMAGE`), the question, the key and the OCR transcription, and answers with a
+single letter. Instead of trusting that letter, we read the log-probabilities of all option letters from the first
+generated token (`SamplingParams(max_tokens=1, logprobs=20)`), softmax them into a distribution over the candidates, and mix
+
+`P = (1 − α) · P_blend + α · P_llm`
+
+with `α` chosen by MAP@3 on the train out-of-fold blend. `α = 0` means the rerank did not help, and the test pass is skipped.
+Results are cached to `llm_{split}_{VLM_CHOICE}.csv` (candidates + probabilities) and restored like the OCR cache.
+
+##### CELL 24 [code] #####
+LETTERS = "ABCDEFGHIJKLMNOP"
+
+def taxonomy_desc():
+    code_col = max(tax.columns, key=lambda c: tax[c].astype(str).isin(CLASSES).mean())
+    text_cols = [c for c in tax.columns if c != code_col and not pd.api.types.is_numeric_dtype(tax[c])]
+    d = {str(r[code_col]): " | ".join(str(r[c]) for c in text_cols if pd.notna(r[c]))[:300] for _, r in tax.iterrows()}
+    d.setdefault("NONE", "No misconception: the working and the final answer are correct.")
+    return d
+
+RERANK_PROMPT = """You are an experienced maths teacher diagnosing an Indonesian K-12 student's handwritten working{img_note}.
+
+Question: {q}
+Correct answer: {key}
+Transcription of the student's working (may contain OCR errors):
+{ocr}
+
+Which option is the ROOT misconception behind this working? Choose NONE if the working is correct.
+{options}
+
+Answer with the letter of the single best option only."""
+
+def rerank_prompt(proc, r, cands):
+    options = "\n".join(f"{LETTERS[i]}. {c}: {TAX_DESC.get(c, '')}" for i, c in enumerate(cands))
+    text = RERANK_PROMPT.format(img_note=" (photo attached)" if RERANK_IMAGE else "", q=str(r.question_text)[:600],
+                                key=r.correct_answer, ocr=strip_lines(r.ocr)[:1500], options=options)
+    content = ([{"type": "image"}] if RERANK_IMAGE else []) + [{"type": "text", "text": text}]
+    return proc.apply_chat_template([{"role": "user", "content": content}], tokenize=False,
+                                    add_generation_prompt=True, enable_thinking=False)
+
+def letter_token_ids(tok, k):
+    ids = []
+    for L in LETTERS[:k]:   # "A" and " A" (Ġ-prefixed BPE token) both count as the letter
+        ids.append({t for t in (tok.convert_tokens_to_ids(L), tok.convert_tokens_to_ids("\u0120" + L))
+                    if isinstance(t, int) and t != tok.unk_token_id})
+    return ids
+
+def option_probs(lp, ids):
+    s = []
+    for tids in ids:
+        v = [lp[t].logprob for t in tids if t in lp]
+        s.append(np.logaddexp.reduce(v) if v else -np.inf)
+    s = np.array(s)
+    floor = (s[np.isfinite(s)].min() - 2.0) if np.isfinite(s).any() else 0.0   # letters outside the top-20
+    s = np.where(np.isfinite(s), s, floor)
+    e = np.exp(s - s.max()); return e / e.sum()
+
+def llm_scores(df, split, P_base, cache_path):
+    restore_cache(os.path.basename(cache_path))
+    top = np.argsort(-P_base, axis=1)[:, :RERANK_K]
+    cands = [[CLASSES[j] for j in row] for row in top]
+    done = {}
+    if os.path.exists(cache_path):
+        c = pd.read_csv(cache_path)
+        done = {t: (cs, ps) for t, cs, ps in zip(c["trace_id"], c["cands"], c["probs"])}
+    key = lambda cs: " ".join(cs)
+    todo = [i for i, t in enumerate(df["trace_id"]) if t not in done or done[t][0] != key(cands[i])]
+    print(f"[rerank {split}] cached={len(df) - len(todo)} todo={len(todo)}")
+    if todo:
+        global _engine
+        from vllm import SamplingParams
+        if "_engine" not in globals(): _engine = load_vllm()
+        llm, proc = _engine
+        ids = letter_token_ids(proc.tokenizer, RERANK_K)
+        sp = SamplingParams(temperature=0.0, max_tokens=1, logprobs=20, seed=SEED)
+        rows, t0 = list(df.itertuples(index=False)), time.time()
+        save = lambda: pd.DataFrame([(t, cs, ps) for t, (cs, ps) in done.items()],
+                                    columns=["trace_id", "cands", "probs"]).to_csv(cache_path, index=False)
+        with ThreadPoolExecutor(8) as pool:
+            for s0 in range(0, len(todo), OCR_CHUNK):
+                idx = todo[s0:s0 + OCR_CHUNK]
+                imgs = (list(pool.map(lambda i: load_image(img_path(rows[i].image_file, split)), idx))
+                        if RERANK_IMAGE else [None] * len(idx))
+                reqs = [{"prompt": rerank_prompt(proc, rows[i], cands[i]), **({"multi_modal_data": {"image": im}} if im is not None else {})}
+                        for i, im in zip(idx, imgs)]
+                outs = llm.generate(reqs, sp, use_tqdm=False)
+                if s0 == 0:
+                    print("  prompt tokens, mean:", int(np.mean([len(o.prompt_token_ids) for o in outs])),
+                          "| first answers:", [o.outputs[0].text for o in outs[:8]])
+                for i, o in zip(idx, outs):
+                    done[rows[i].trace_id] = (key(cands[i]), " ".join(f"{p:.5f}" for p in option_probs(o.outputs[0].logprobs[0], ids)))
+                save(); progress(s0 + len(idx), len(todo), t0)
+    P = np.zeros_like(P_base)
+    for i, t in enumerate(df["trace_id"]):
+        P[i, top[i]] = np.array(done[t][1].split(), float)
+    return P
+
+if RERANK and USE_TEXT and OCR_BACKEND == "vllm":
+    TAX_DESC = taxonomy_desc()
+    if RERANK_K == "auto":
+        RERANK_K = next((k for k in (8, 10, 12, 14, 16) if REC[k] >= RERANK_RECALL), 16)
+    print(f"RERANK_K = {RERANK_K} (OOF recall@K {REC.get(RERANK_K, float('nan')):.3f})")
+    L_tr = llm_scores(train, "train", P_oof, f"{WORK_DIR}/llm_train_{VLM_CHOICE}.csv")
+    print("train OOF MAP@3  blend: %.4f | LLM alone (top-%d): %.4f" % (map3(yt, top3_from_proba(P_oof)), RERANK_K,
+                                                                       map3(yt, top3_from_proba(L_tr + 1e-9 * P_oof))))
+    alpha = max(np.linspace(0, 1, 21), key=lambda a: (map3(yt, top3_from_proba((1 - a) * P_oof + a * L_tr)), -a))
+    print("rerank weight alpha = %.2f -> train OOF MAP@3 %.4f" % (alpha, map3(yt, top3_from_proba((1 - alpha) * P_oof + alpha * L_tr))))
+    if alpha > 0:
+        L_te = llm_scores(test, "test", P_te, f"{WORK_DIR}/llm_test_{VLM_CHOICE}.csv")
+        blend_top1 = pd.Series([t[0] for t in top3_from_proba(P_te)])
+        FINAL_OOF, FINAL_TE = (1 - alpha) * P_oof + alpha * L_tr, (1 - alpha) * P_te + alpha * L_te
+        out = write_sub(FINAL_TE)
+        print(f"submission.csv source: blend + LLM rerank (alpha={alpha:.2f}) | top-1 differs from blend on",
+              f"{(out['root_code'].str.split().str[0] != blend_top1).mean():.1%}", "of rows")
+        print(out["root_code"].str.split().str[0].value_counts().head(10))
+        assert len(out) == len(test) and out["trace_id"].is_unique
+    else:
+        print("rerank does not improve the OOF score – submission.csv stays the blend")
+else:
+    print("rerank skipped (needs RERANK, OCR text and the vLLM backend)")
+
+##### CELL 25 [markdown] #####
+## 8. Save probabilities for downstream blending
+
+`probs_test_baseline.npy` (behind `submission.csv`) and `probs_oof_baseline.npy` (the same pipeline on the train
+out-of-fold predictions) are written with the class order and row ids, so `misconception_lora.ipynb` can blend
+the fine-tuned model with this pipeline (attach this notebook's output as its input).
+
+##### CELL 26 [code] #####
+np.save(f"{WORK_DIR}/probs_test_baseline.npy", FINAL_TE.astype(np.float32))
+if FINAL_OOF is not None: np.save(f"{WORK_DIR}/probs_oof_baseline.npy", FINAL_OOF.astype(np.float32))
+json.dump({"classes": CLASSES, "train_ids": train["trace_id"].tolist(), "test_ids": test["trace_id"].tolist(),
+           "oof_map3": map3(train["root_code"].values, top3_from_proba(FINAL_OOF)) if FINAL_OOF is not None else None},
+          open(f"{WORK_DIR}/probs_meta_baseline.json", "w"))
+print("saved baseline probabilities | OOF MAP@3:", None if FINAL_OOF is None else round(map3(train["root_code"].values, top3_from_proba(FINAL_OOF)), 4))
+
+##### CELL 27 [markdown] #####
+## Next steps
+- **Fine-tune a VLM classifier** – done in `misconception_lora.ipynb` (Qwen3-VL + LoRA + classification head, 5-fold), which
+  blends with the probabilities saved above. Next: pseudo-label the 50k unlabelled images with it.
+- **Stronger rerank**: let the model solve the problem first (thinking mode, or a two-turn prompt) before choosing, and add few-shot examples per candidate code from train.
+- **Fine-tune a text→code LLM** (Qwen2.5-7B/14B, LoRA, classification head), using the `misconceptions` column as auxiliary supervision (explanation, erroneous step).
+- **Two-stage model**: NONE vs. error (from answer match + VLM), then classify the code within the error group.
+
+##### CELL 28 [markdown] #####
+## References
+
+**Competition & data**
+- Misconception Detection in K-12 Student Workings – Kaggle competition (CoLearn Lab, 2026): https://www.kaggle.com/competitions/misconception-detection-in-k12-student-workings
+- CoLearn Lab, *"CoLearn Lab launches global Kaggle Competition to teach AI to diagnose student misconceptions in handwritten maths"*: https://colearnlab.substack.com/p/colearn-lab-launches-global-kaggle
+
+**Related work / prior competitions**
+- *Benchmarking Large Language Models for Diagnosing Students' Cognitive Skills from Handwritten Math Work*, arXiv:2504.00843: https://arxiv.org/abs/2504.00843
+- Eedi – Mining Misconceptions in Mathematics (Kaggle, 2024): https://www.kaggle.com/competitions/eedi-mining-misconceptions-in-mathematics
+- MAP – Charting Student Math Misunderstandings (Kaggle, 2025; also scored with MAP@3) and its case study: https://the-learning-agency.com/the-cutting-ed/article/case-study-math-misconceptions-competition/
+
+**Models & methods used in this notebook**
+- Qwen Team, *Qwen2.5-VL Technical Report*, arXiv:2502.13923 (2025): https://arxiv.org/abs/2502.13923 – model card: https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct
+- W. Kwon et al., *Efficient Memory Management for Large Language Model Serving with PagedAttention* (vLLM), SOSP 2023, arXiv:2309.06180 –
+  docs: https://docs.vllm.ai (offline multimodal inference: `examples/generate/multimodal/vision_language_offline.py` in the vLLM repo)
+- Hugging Face Transformers, Qwen2.5-VL docs: https://huggingface.co/docs/transformers/model_doc/qwen2_5_vl
+- Qwen Team, *Qwen3.5-9B* model card (thinking mode, sampling, serving): https://huggingface.co/Qwen/Qwen3.5-9B –
+  Kaggle copy used here: https://www.kaggle.com/models/shelterw/qwen3.5/Transformers/qwen3.5-9b
+- D. Micci-Barreca, *A preprocessing scheme for high-cardinality categorical attributes in classification and prediction problems*, SIGKDD Explorations 3(1), 2001 (hierarchical smoothed priors).
+- scikit-learn: `TfidfVectorizer` and `LogisticRegression` – https://scikit-learn.org/stable/modules/feature_extraction.html#text-feature-extraction
+- E. Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models*, arXiv:2106.09685 (for the fine-tuning next steps).

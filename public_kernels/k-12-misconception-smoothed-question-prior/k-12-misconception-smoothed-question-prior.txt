@@ -1,0 +1,94 @@
+
+##### CELL 0 [markdown] #####
+# K-12 Misconception: Smoothed Question Prior Baseline
+
+A simple, CPU-only baseline that uses **only the competition CSVs** (no images, no VLM/LLM, no external data).
+
+**Idea.** The same question appears in train and test (answered by different students), and the error distribution is strongly question-specific. We predict `root_code` with a hierarchical, Bayesian-smoothed frequency prior:
+
+1. **Global** distribution of `root_code` over train (including `NONE`, ~1/3 of rows).
+2. **Topic** distribution, smoothed toward global with pseudo-count `a_t = 16`.
+3. **Question** distribution, smoothed toward the topic prior with pseudo-count `a_q = 8`.
+
+**NONE handling.** `NONE` is treated as an ordinary class inside the prior, so it appears in the top-3 whenever it is likely for that question/topic. We also evaluate forcing `NONE` into the top-3; on CV it does not help, so it is off by default.
+
+We report 5-fold stratified CV MAP@3 below. It is a starting point: reading the handwriting (e.g. whether the final answer matches the key) is where the real gains are.
+
+##### CELL 1 [code] #####
+import numpy as np, pandas as pd, glob, os
+from collections import Counter
+from sklearn.model_selection import StratifiedKFold
+D = os.path.dirname(glob.glob('/kaggle/input/**/train.csv', recursive=True)[0])
+tr = pd.read_csv(f'{D}/train.csv'); te = pd.read_csv(f'{D}/test.csv')
+print(D, tr.shape, te.shape)
+print(tr.root_code.value_counts().head(10))
+
+##### CELL 2 [markdown] #####
+## Prior model and metric
+
+##### CELL 3 [code] #####
+def map3(y, preds):
+    s = 0.0
+    for t, p in zip(y, preds):
+        seen = []
+        for k, c in enumerate(p[:3]):
+            if c in seen: continue
+            seen.append(c)
+            if c == t: s += 1/(k+1); break
+    return s/len(y)
+
+def dist(s):
+    c = Counter(s); n = sum(c.values()); return {k: v/n for k, v in c.items()}
+
+def fit(df, a_q=8.0, a_t=16.0):
+    return dict(g=dist(df.root_code),
+                topic={k: dist(v) for k, v in df.groupby('topic_name').root_code},
+                tn=df.topic_name.value_counts().to_dict(),
+                q={k: list(v) for k, v in df.groupby('question_id').root_code},
+                a_q=a_q, a_t=a_t)
+
+def score_row(m, r):
+    g = m['g']; codes = set(g); p = g
+    if r.topic_name in m['topic']:
+        n = m['tn'][r.topic_name]; td = m['topic'][r.topic_name]
+        p = {c: (n*td.get(c, 0) + m['a_t']*g[c])/(n + m['a_t']) for c in codes}
+    if r.question_id in m['q']:
+        qs = m['q'][r.question_id]; n = len(qs); qd = dist(qs)
+        p = {c: (n*qd.get(c, 0) + m['a_q']*p[c])/(n + m['a_q']) for c in codes}
+    return p
+
+def top3(p, force_none=None):
+    r = [c for c, _ in sorted(p.items(), key=lambda x: -x[1])][:3]
+    if force_none is not None and 'NONE' not in r:
+        r = (r[:force_none] + ['NONE'] + r[force_none:])[:3]
+    return r
+
+##### CELL 4 [markdown] #####
+## 5-fold CV
+
+##### CELL 5 [code] #####
+def cv(a_q=8, a_t=16, force_none=None, n=5, seed=42):
+    vc = tr.root_code.value_counts()
+    strat = tr.root_code.where(tr.root_code.map(vc) >= n, 'RARE')
+    sc = []
+    for a, b in StratifiedKFold(n, shuffle=True, random_state=seed).split(tr, strat):
+        m = fit(tr.iloc[a], a_q, a_t); va = tr.iloc[b]
+        sc.append(map3(va.root_code, [top3(score_row(m, r), force_none) for r in va.itertuples()]))
+    return np.mean(sc), np.std(sc)
+
+print('all NONE            : %.4f' % map3(tr.root_code, [['NONE']]*len(tr)))
+for name, kw in [('topic prior only (question ignored)', dict(a_q=1e9)),
+                 ('question+topic prior', {}),
+                 ('  + force NONE at rank 2', dict(force_none=1)),
+                 ('  + force NONE at rank 3', dict(force_none=2))]:
+    mu, sd = cv(**kw); print(f'{name:40s} CV MAP@3 = {mu:.4f} +- {sd:.4f}')
+
+##### CELL 6 [markdown] #####
+## Fit on full train and write `submission.csv`
+
+##### CELL 7 [code] #####
+m = fit(tr)
+sub = pd.DataFrame({'trace_id': te.trace_id,
+                    'root_code': [' '.join(top3(score_row(m, r))) for r in te.itertuples()]})
+sub.to_csv('submission.csv', index=False)
+print(sub.shape); sub.head()

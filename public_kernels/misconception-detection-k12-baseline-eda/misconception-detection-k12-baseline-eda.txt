@@ -1,0 +1,223 @@
+
+##### CELL 0 [markdown] #####
+# Misconception Detection K12 Baseline: Exploratory Data Analysis
+
+A step-by-step look at the labeled examples, taxonomy, curriculum coverage, and train/test overlap. Each plot has a short, data-derived finding below it. Outputs are aggregate only: this notebook does not display individual records, handwriting, transcriptions, or student images.
+
+##### CELL 1 [markdown] #####
+## Start here: what is this competition?
+
+The goal is to identify the **root misconception** behind a student's handwritten math solution. The model gets the question and answer key, plus a photo of the student's working, and predicts one taxonomy code. `NONE` means the work has no major misconception. The examples in this dataset are in Bahasa Indonesia.
+
+### What is in the data?
+
+- `train.csv` has 1,500 attempts with the target `root_code`.
+- `test.csv` has 3,498 attempts without target labels.
+- `taxonomy_v1.csv` describes the 75 misconception codes.
+- `image_file` points to the student's working image. `question_text`, `correct_answer`, `grade`, and `topic_name` provide context.
+- `transcription_steps` is supplied for training rows only. It is **not** present in test, so a submission model cannot depend on the provided transcription.
+
+### How is a submission scored?
+
+The metric is **MAP@3**. Return up to three codes, ordered from most to least likely, as a space-separated string such as `ALG-06 CAL-01 NONE`. A correct first choice earns 1 point, second earns 0.5, third earns about 0.33, and a code outside the top three earns 0.
+
+### How to read the charts
+
+A *trace* is one student's attempt. A `question_id` can occur on many traces because different students answer the same question. A *long tail* means a few codes have many examples while many codes have very few. Train/test comparisons help check whether the competition test set resembles the labeled training set. Each section explains what its chart measures and gives a finding. Run the notebook from top to bottom.
+
+##### CELL 2 [code] #####
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+DATA_ROOT = Path('/kaggle/input/competitions/misconception-detection-in-k-12-student-math-workings')
+if not (DATA_ROOT / 'train.csv').exists():
+    DATA_ROOT = next(Path('/kaggle/input').rglob('train.csv')).parent
+train = pd.read_csv(DATA_ROOT / 'train.csv')
+test = pd.read_csv(DATA_ROOT / 'test.csv')
+taxonomy = pd.read_csv(next(DATA_ROOT.rglob('taxonomy_v1.csv')))
+sns.set_theme(style='whitegrid', context='notebook', palette='deep')
+plt.rcParams.update({'figure.figsize': (12, 6), 'axes.titleweight': 'bold', 'axes.titlesize': 15})
+
+train_question_ids = set(train['question_id'].dropna())
+test_question_ids = set(test['question_id'].dropna())
+test_shared_mask = test['question_id'].isin(train_question_ids)
+print(f'Train traces: {len(train):,} | Test traces: {len(test):,}')
+print(f'Taxonomy misconception codes: {len(taxonomy):,} | Target codes represented in train: {train.root_code.nunique():,}')
+print(f'Train/test shared question IDs: {len(train_question_ids & test_question_ids):,}')
+print('Raw examples and source images are intentionally not displayed.')
+
+##### CELL 3 [markdown] #####
+## 1. Dataset scale and question overlap
+
+A question ID identifies the math prompt, not a particular student attempt. Because the same prompt can appear in both sets, the chart shows how many test attempts have a question represented in training. This is why a random row split is a better primary validation design than holding out every question.
+
+##### CELL 4 [code] #####
+overlap_rows = pd.Series({
+    'Question seen in train': int(test_shared_mask.sum()),
+    'Question not seen in train': int((~test_shared_mask).sum()),
+})
+fig, ax = plt.subplots(figsize=(9, 5))
+sns.barplot(x=overlap_rows.index, y=overlap_rows.values, hue=overlap_rows.index, legend=False, palette=['#2B7A78', '#C47A35'], ax=ax)
+ax.bar_label(ax.containers[0], fmt='%,d', padding=4)
+ax.set(title='Test rows by question overlap', xlabel='', ylabel='Test traces')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+share = test_shared_mask.mean()
+print(f'Finding: {share:.1%} of test rows use a question_id represented in training; preserve this overlap in the primary validation split.')
+
+##### CELL 5 [markdown] #####
+## 2. Target distribution
+
+`root_code` is the label to predict. `NONE` is a valid target for work with no major misconception. This chart shows the 25 most common targets; higher bars mean more labeled examples. MAP@3 rewards ranking the true code in the top three.
+
+##### CELL 6 [code] #####
+label_counts = train['root_code'].value_counts()
+top_labels = label_counts.head(25).sort_values()
+fig, ax = plt.subplots(figsize=(11, 9))
+colors = ['#C47A35' if code == 'NONE' else '#3B79A3' for code in top_labels.index]
+ax.barh(top_labels.index, top_labels.values, color=colors)
+ax.bar_label(ax.containers[0], fmt='%d', padding=3, fontsize=8)
+ax.set(title='25 most frequent root codes', xlabel='Labeled traces', ylabel='Root code')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+none_share = train['root_code'].eq('NONE').mean()
+singletons = int(label_counts.eq(1).sum())
+unseen_taxonomy_codes = sorted(set(taxonomy['id']) - set(train['root_code']))
+print(f'Finding: NONE is {none_share:.1%} of labeled traces; {singletons} observed target codes have only one training example.')
+print(f'Taxonomy codes absent from labeled root_code values: {len(unseen_taxonomy_codes)}.')
+
+##### CELL 7 [code] #####
+fig, ax = plt.subplots(figsize=(10, 5))
+sns.histplot(label_counts.values, bins=20, color='#6A5A91', ax=ax)
+ax.set(title='Long tail of examples per observed root code', xlabel='Training examples for a code', ylabel='Number of codes')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print(f'Finding: median support is {label_counts.median():.0f} examples per observed code; the minimum is {label_counts.min()} and maximum is {label_counts.max()}.')
+
+##### CELL 8 [markdown] #####
+## 3. Taxonomy composition
+
+The taxonomy groups misconceptions by their nature, such as conceptual, procedural, careless, or meta-level. The first chart counts training traces in each group, while the second counts taxonomy codes by their default severity. `NONE` is separate because it is not a misconception code.
+
+##### CELL 9 [code] #####
+labeled_nature = train[['root_code']].merge(taxonomy[['id', 'nature']], left_on='root_code', right_on='id', how='left')
+labeled_nature['nature'] = labeled_nature['nature'].fillna('NONE / no major misconception')
+nature_counts = labeled_nature['nature'].value_counts().sort_values()
+fig, ax = plt.subplots(figsize=(10, 5))
+ax.barh(nature_counts.index, nature_counts.values, color=sns.color_palette('crest', len(nature_counts)))
+ax.bar_label(ax.containers[0], fmt='%d', padding=4)
+ax.set(title='Training examples by taxonomy nature', xlabel='Labeled traces', ylabel='Nature')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print('Finding: taxonomy nature is assigned from the organizer taxonomy; NONE is shown as a separate outcome, not as a misconception type.')
+
+##### CELL 10 [code] #####
+severity_counts = taxonomy['default_severity'].fillna('unspecified').value_counts()
+fig, ax = plt.subplots(figsize=(8, 4.5))
+sns.barplot(x=severity_counts.index, y=severity_counts.values, hue=severity_counts.index, legend=False, palette='flare', ax=ax)
+ax.bar_label(ax.containers[0], fmt='%d', padding=3)
+ax.set(title='Taxonomy codes by default severity', xlabel='Default severity', ylabel='Number of taxonomy codes')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print('Finding: severity is taxonomy metadata; it is not itself the prediction target.')
+
+##### CELL 11 [markdown] #####
+## 4. Curriculum and grade coverage
+
+A topic is the curriculum area of the question; grade is the student's school grade. The first chart shows which topics have most labeled attempts. The next two compare train and test proportions by grade and topic. Similar bars suggest similar coverage; large gaps can indicate distribution shift.
+
+##### CELL 12 [code] #####
+topic_counts = train['topic_name'].value_counts().head(20).sort_values()
+fig, ax = plt.subplots(figsize=(11, 8))
+ax.barh(topic_counts.index, topic_counts.values, color='#2B8C7F')
+ax.bar_label(ax.containers[0], fmt='%d', padding=3, fontsize=8)
+ax.set(title='Top curriculum topics in training', xlabel='Labeled traces', ylabel='Topic')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print(f'Finding: {train.topic_name.nunique()} topics occur in the labeled set; the top 20 account for {train.topic_name.value_counts().head(20).sum() / len(train):.1%} of traces.')
+
+##### CELL 13 [code] #####
+grade_mix = pd.concat([
+    train['grade'].astype(str).value_counts(normalize=True).rename('share').rename_axis('grade').reset_index().assign(split='train'),
+    test['grade'].astype(str).value_counts(normalize=True).rename('share').rename_axis('grade').reset_index().assign(split='test'),
+]).sort_values('grade', key=lambda s: s.astype(int))
+fig, ax = plt.subplots(figsize=(10, 5))
+sns.barplot(data=grade_mix, x='grade', y='share', hue='split', palette=['#3977A8', '#E3A447'], ax=ax)
+ax.set(title='Grade mix: training vs test', xlabel='Grade', ylabel='Share of traces')
+ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda value, _: f'{value:.0%}'))
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+grade_delta = (train['grade'].astype(str).value_counts(normalize=True) - test['grade'].astype(str).value_counts(normalize=True)).abs().fillna(0)
+print(f'Finding: the largest absolute train/test grade-share difference is {grade_delta.max():.1%}.')
+
+##### CELL 14 [code] #####
+topic_share = pd.concat([
+    train['topic_name'].value_counts(normalize=True).rename('share').rename_axis('topic').reset_index().assign(split='train'),
+    test['topic_name'].value_counts(normalize=True).rename('share').rename_axis('topic').reset_index().assign(split='test'),
+])
+top_topics = train['topic_name'].value_counts().head(15).index
+topic_share = topic_share[topic_share['topic'].isin(top_topics)]
+fig, ax = plt.subplots(figsize=(12, 7))
+sns.barplot(data=topic_share, x='share', y='topic', hue='split', palette=['#3977A8', '#E3A447'], ax=ax)
+ax.set(title='Train/test topic mix for the 15 largest training topics', xlabel='Share of traces', ylabel='Topic')
+ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda value, _: f'{value:.0%}'))
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print('Finding: use this distribution check when deciding whether topic priors need calibration for test.')
+
+##### CELL 15 [markdown] #####
+## 5. Repeated questions and annotation flags
+
+The first chart shows how many labeled attempts support each question. The heatmap compares two training annotations: whether the final answer is correct and whether the working is marked clean. They are related signals, but they are not interchangeable with the root misconception label.
+
+##### CELL 16 [code] #####
+question_support = train.groupby('question_id').size()
+fig, ax = plt.subplots(figsize=(9, 5))
+sns.histplot(question_support, discrete=True, color='#6A5A91', ax=ax)
+ax.set(title='Labeled attempts per question', xlabel='Training traces for a question', ylabel='Number of questions')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print(f'Finding: median labeled attempts per question is {question_support.median():.0f}; {int(question_support.eq(1).sum())} questions have one labeled attempt.')
+
+##### CELL 17 [code] #####
+flag_mix = pd.crosstab(train['final_answer_correct'], train['clean'], normalize='all')
+fig, ax = plt.subplots(figsize=(8, 5))
+sns.heatmap(flag_mix, annot=True, fmt='.1%', cmap='Blues', cbar=False, ax=ax)
+ax.set(title='Joint distribution of answer-correct and clean flags', xlabel='Clean flag', ylabel='Final answer correct')
+plt.show()
+print('Finding: these flags are related but not identical; retain them as distinct inputs/diagnostics.')
+
+##### CELL 18 [markdown] #####
+## 6. Text and optional diagram coverage
+
+These final charts summarize text lengths and whether the question includes an optional diagram. They show data availability without reproducing question text, student transcription, or images. Remember that the provided transcription is training-only; test-time text must come from other available fields or a model-generated reading of the image.
+
+##### CELL 19 [code] #####
+lengths = pd.DataFrame({
+    'Question text': train['question_text'].fillna('').str.len(),
+    'Training transcription': train['transcription_steps'].fillna('').str.len(),
+})
+lengths = lengths.melt(var_name='field', value_name='characters')
+fig, ax = plt.subplots(figsize=(10, 5))
+sns.histplot(data=lengths, x='characters', hue='field', stat='density', common_norm=False, element='step', fill=False, ax=ax)
+ax.set(title='Character-length distributions (no text displayed)', xlabel='Characters per field', ylabel='Density')
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print('Finding: transcription length gives a rough indication of handwriting/work-step complexity; it is absent from test and cannot be a direct test-time feature.')
+
+##### CELL 20 [code] #####
+diagram_share = pd.DataFrame({
+    'split': ['train', 'test'],
+    'question diagram available': [train['question_image_file'].fillna('').ne('').mean(), test['question_image_file'].fillna('').ne('').mean()],
+})
+fig, ax = plt.subplots(figsize=(8, 4.5))
+bars = ax.bar(diagram_share['split'], diagram_share['question diagram available'], color=['#3977A8', '#E3A447'])
+ax.bar_label(bars, padding=3, labels=[f'{x:.1%}' for x in diagram_share['question diagram available']])
+ax.set(title='Rows with an optional question diagram', xlabel='', ylabel='Share of traces', ylim=(0, 1))
+ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda value, _: f'{value:.0%}'))
+ax.spines[['top', 'right']].set_visible(False)
+plt.show()
+print(f'Finding: question diagrams are present in {diagram_share.iloc[0, 1]:.1%} of train rows and {diagram_share.iloc[1, 1]:.1%} of test rows.')

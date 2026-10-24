@@ -1,0 +1,27 @@
+{
+  "id": "honghanhhh/k-12-first-baseline-lb-0-597",
+  "id_no": 137540135,
+  "title": "K-12 first baseline | LB 0.597",
+  "code_file": "k-12-first-baseline-lb-0-597.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": false,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [
+    ""
+  ],
+  "competition_sources": [
+    "misconception-detection-in-k-12-student-math-workings"
+  ],
+  "model_sources": [
+    "shelterw/qwen3.5/Transformers/qwen3.5-9b/1"
+  ],
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:2757e0c7d1e0a9cb43da657b97e223c321a98f5014bdf64f44f2f6b083ad2b2f",
+  "machine_shape": "NvidiaTeslaT4"
+}

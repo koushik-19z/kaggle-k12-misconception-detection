@@ -1,0 +1,1308 @@
+
+##### CELL 0 [markdown] #####
+# Misconception Detection — Two Base Pipelines and Three Ensembles
+
+The task is to read a photo of a student's handwritten maths working and name the root misconception behind it, or `NONE`. Scoring is MAP@3 over 75 taxonomy codes plus `NONE`.
+
+The EDA (separate notebook) shaped this baseline:
+
+- Test rows only carry the photo and the question context, so the handwriting has to be read by the model.
+- `NONE` is 33.7% of train, and whether the final answer matches the key almost decides it (P(NONE | correct answer) = 0.94).
+- 95.7% of test rows are on a question seen in train. A smoothed question/topic prior alone reaches about 0.46–0.48 MAP@3 (leave-one-out).
+- 13 codes have a single training example, so anything class-specific has to be shared or regularised.
+
+Two base pipelines see the problem differently, and three ensembles combine them:
+
+| # | Submission | What it is |
+|---|---|---|
+| 1 | `sub_A_read_diagnose.csv` | **Pipeline A** — Qwen2.5-VL-3B (LoRA) transcribes the photo, mDeBERTa-v3-base classifies the transcription |
+| 2 | `sub_B_vlm_classifier.csv` | **Pipeline B** — Qwen2.5-VL-3B (LoRA) with a classification head, straight from image + question |
+| 3 | `sub_avg.csv` | Plain average of A and B |
+| 4 | `sub_stack_lr.csv` | Logistic-regression stacker on A, B, the prior and confidence features, trained on out-of-fold predictions |
+| 5 | `sub_cobyla.csv` | Log-space blend of A, B and the prior, weights optimised for OOF MAP@3 with COBYLA |
+
+Everything uses the same 4 stratified folds, so every row of train gets an out-of-fold prediction from each pipeline. The two pipelines run as scripts, one per GPU (Kaggle T4 ×2). On a single GPU they run one after the other.
+
+Internet has to be on: the model weights are pulled from the Hugging Face Hub.
+
+## Run mode
+
+The full run takes about 8 hours on two T4s. Most of it goes to reading 5,000 photos and to scoring the test set with each of Pipeline B's four fold models.
+
+`SMOKE_TEST = True` is a quick end-to-end check of the whole notebook, worth running after any change. It takes about 25 minutes:
+
+- 128 training rows and 48 test rows, including the longest transcriptions and the longest questions, which are the inputs most likely to run out of memory;
+- one epoch per Qwen stage and three for the diagnoser;
+- output goes to `work_smoke/`, no `submission.csv` is written, and the training summary also estimates the full run time.
+
+##### CELL 1 [code] #####
+SMOKE_TEST = False
+
+##### CELL 2 [markdown] #####
+## Setup
+
+##### CELL 3 [code] #####
+import importlib, importlib.metadata, subprocess, sys
+from packaging.version import Version
+
+def pip_install(*args):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *args], check=True)
+
+for pkg in ("peft", "rapidfuzz"):
+    if importlib.util.find_spec(pkg) is None:
+        pip_install(pkg)
+if importlib.util.find_spec("torchao") is not None and Version(importlib.metadata.version("torchao")) < Version("0.16.0"):
+    pip_install("--upgrade", "torchao>=0.16.0")
+
+##### CELL 4 [code] #####
+import os, re, gc, glob, json, time, shutil, warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import torch, transformers, peft, sklearn, scipy
+from sklearn.model_selection import StratifiedKFold
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from scipy.optimize import minimize
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.max_colwidth", 120)
+plt.rcParams.update({"figure.dpi": 110, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.alpha": .25})
+
+print("torch", torch.__version__, "| transformers", transformers.__version__, "| peft", peft.__version__, "| sklearn", sklearn.__version__)
+N_GPU = torch.cuda.device_count()
+for i in range(N_GPU):
+    p = torch.cuda.get_device_properties(i)
+    print(f"GPU {i}: {p.name}, {p.total_memory / 2**30:.1f} GB, compute capability {p.major}.{p.minor}")
+
+##### CELL 5 [markdown] #####
+## Shared configuration and helpers
+
+`common.py` holds the paths, model ids and hyper-parameters, plus the helpers used by the scripts and by this notebook.
+
+- **Images** are EXIF-corrected and downscaled to a pixel budget before they reach the processor. That fixes the number of visual tokens per photo (about 640 for the reader, 512 for the classifier), whatever the source resolution.
+- **Precision.** T4 GPUs have no bf16, so the frozen weights are kept in fp16. The LoRA adapters and the classification head stay in fp32. Qwen2.5 has a few very large activations, and on some inputs these exceed the fp16 range. Every linear layer, the input of every `down_proj` and every decoder and vision block therefore pass their output through a guard that maps `inf` and `NaN` back into range. It is one elementwise pass per layer, and inputs that stay in range are unchanged. Any prediction row that still comes out non-finite falls back to the class prior and is counted in the training summary.
+- **LoRA targets** are found from module names rather than given as short names. The vision blocks of Qwen2.5-VL also contain `gate_proj`, `up_proj` and `down_proj`, so a plain `target_modules=["gate_proj", ...]` would put adapters inside the vision encoder too. The helper keeps only the projections of the language-model decoder layers, optionally only the upper ones.
+- **Backpropagation depth.** Enabling gradient checkpointing in `transformers` registers hooks that make the token embeddings and the vision patch embeddings require gradients. With non-reentrant checkpointing they are not needed, so they are removed. The backward pass then stops at the lowest adapted decoder layer and never enters the vision tower.
+- **Training loop.** `fit_adapter` is a short explicit loop shared by both VLM stages:
+  - fp16 autocast;
+  - gradients are accumulated per sample in fp32, so a sample whose loss or gradients are not finite is dropped on its own and counted, and the rest of the accumulation window still counts;
+  - a loss scale that halves on such a sample, never goes below 1, and doubles again after 200 clean samples;
+  - gradients are clipped at 1.0;
+  - a cosine schedule with warm-up.
+
+##### CELL 6 [code] #####
+%%writefile common.py
+import os, re, math, json, time, random
+import numpy as np
+import pandas as pd
+from PIL import Image, ImageOps
+
+DATA_DIR = "/kaggle/input/competitions/misconception-detection-in-k-12-student-math-workings"
+COMP_DIR = f"{DATA_DIR}/competition_data"
+TAXONOMY_PATH = f"{COMP_DIR}/taxonomy_v1.csv"
+SAMPLE_SUB_PATH = f"{COMP_DIR}/sample_submission.csv"
+TRAIN_IMG_DIR = f"{COMP_DIR}/images/train"
+TEST_IMG_DIR = f"{COMP_DIR}/images/test"
+SMOKE_TEST = os.environ.get("SMOKE_TEST", "0") == "1"
+WORK_DIR = "/kaggle/working/work_smoke" if SMOKE_TEST else "/kaggle/working/work"
+OUT_DIR = WORK_DIR if SMOKE_TEST else "/kaggle/working"
+
+SEED = 42
+N_FOLDS = 4
+
+VLM_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
+TEXT_ID = "microsoft/mdeberta-v3-base"
+
+READER = dict(max_pixels=640 * 28 * 28, epochs=2, lr=2e-4, grad_accum=8, lora_r=16, lora_alpha=32, lora_dropout=0.05, layer_fraction=1.0, max_target_chars=1400, max_new_tokens=448, gen_batch=24)
+CLASSIFIER = dict(max_pixels=512 * 28 * 28, epochs=2, lr=1e-4, head_lr=5e-4, grad_accum=8, lora_r=16, lora_alpha=32, lora_dropout=0.05, layer_fraction=0.5, label_smoothing=0.05, pred_batch=8)
+DIAGNOSER = dict(max_len=512, epochs=10, lr=4e-5, batch=16, add_gold=True)
+
+FULL_EPOCHS = dict(reader=READER["epochs"], classifier=CLASSIFIER["epochs"], diagnoser=DIAGNOSER["epochs"])
+SMOKE = dict(train_rows=128, test_rows=48, n_longest=8)
+if SMOKE_TEST:
+    READER.update(epochs=1)
+    CLASSIFIER.update(epochs=1)
+    DIAGNOSER.update(epochs=3)
+
+LORA_PROJ = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+
+def seed_everything(seed=SEED):
+    import torch
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+
+
+def smoke_subset(df, n, long_col):
+    longest = df[long_col].fillna("").astype(str).str.len().nlargest(SMOKE["n_longest"]).index
+    rest = df.drop(index=longest).sample(n - len(longest), random_state=SEED).index
+    return df.loc[sorted(longest.union(rest))].reset_index(drop=True)
+
+
+def load_data(require_folds=False):
+    train = pd.read_csv(f"{DATA_DIR}/train.csv")
+    test = pd.read_csv(f"{DATA_DIR}/test.csv")
+    tax = pd.read_csv(TAXONOMY_PATH)
+    labels = sorted(tax["id"]) + ["NONE"]
+    if SMOKE_TEST:
+        train = smoke_subset(train, SMOKE["train_rows"], "transcription_steps")
+        test = smoke_subset(test, SMOKE["test_rows"], "question_text")
+    train["label"] = train["root_code"].map({c: i for i, c in enumerate(labels)}).astype(int)
+    folds_path = f"{WORK_DIR}/folds.csv"
+    if os.path.exists(folds_path):
+        train = train.merge(pd.read_csv(folds_path), on="trace_id", how="left")
+    if require_folds and ("fold" not in train or train["fold"].isna().any()):
+        raise RuntimeError(f"{folds_path} is missing or does not cover the training rows; the folds cell has to run first")
+    train["path"] = TRAIN_IMG_DIR + "/" + train["image_file"]
+    test["path"] = TEST_IMG_DIR + "/" + test["image_file"]
+    return train, test, tax, labels
+
+
+def clip(s, n):
+    s = "" if s is None or (isinstance(s, float) and math.isnan(s)) else str(s)
+    s = re.sub(r"[ \t]+", " ", s).strip()
+    return s if len(s) <= n else s[:n] + " ..."
+
+
+def context_text(r):
+    return (f"Grade {r.grade} | Topic: {r.topic_name}\n"
+            f"Question: {clip(r.question_text, 700)}\n"
+            f"Answer key: {clip(r.correct_answer, 150)}")
+
+
+def load_image(path, max_pixels):
+    im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    w, h = im.size
+    scale = min(1.0, math.sqrt(max_pixels / (w * h)))
+    scale = max(scale, 56 / min(w, h)) if min(w, h) * scale < 56 else scale
+    if scale != 1.0:
+        im = im.resize((max(56, round(w * scale)), max(56, round(h * scale))), Image.BICUBIC)
+    return im
+
+
+def image_area(path):
+    with Image.open(path) as im:
+        return im.size[0] * im.size[1]
+
+
+def reset_peak():
+    import torch
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+
+def peak_gb():
+    import torch
+    return round(torch.cuda.max_memory_allocated() / 2**30, 2) if torch.cuda.is_available() else 0.0
+
+
+def save_diag(stage, key, value):
+    path = f"{WORK_DIR}/diag_{stage}.json"
+    d = json.load(open(path)) if os.path.exists(path) else {}
+    d[key] = value
+    json.dump(d, open(path, "w"), indent=1, default=float)
+
+
+def torch_setup():
+    import torch
+    if torch.cuda.is_available():
+        dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+        return torch.device("cuda"), dtype
+    return torch.device("cpu"), torch.float32
+
+
+def precision_flags(dtype):
+    import torch
+    return dict(bf16=dtype == torch.bfloat16, fp16=dtype == torch.float16)
+
+
+def dtype_kwarg(dtype):
+    import transformers
+    from packaging.version import Version
+    return {("dtype" if Version(transformers.__version__) >= Version("4.56") else "torch_dtype"): dtype}
+
+
+def load_vlm(model_id, dtype, device):
+    from transformers import AutoModelForImageTextToText
+    model = AutoModelForImageTextToText.from_pretrained(model_id, attn_implementation="sdpa", **dtype_kwarg(dtype))
+    model = model.to(device)
+    add_fp16_guards(model)
+    return model
+
+
+FP16_LIMIT = 65504.0 - 1000.0
+
+
+def fp16_safe(t):
+    import torch
+    if torch.is_tensor(t) and t.dtype == torch.float16:
+        return torch.nan_to_num(t, nan=0.0, posinf=FP16_LIMIT, neginf=-FP16_LIMIT).clamp_(-FP16_LIMIT, FP16_LIMIT)
+    return t
+
+
+def _guard_output(module, args, output):
+    if isinstance(output, tuple):
+        return (fp16_safe(output[0]),) + tuple(output[1:])
+    return fp16_safe(output)
+
+
+def _guard_inputs(module, args):
+    return tuple(fp16_safe(a) for a in args)
+
+
+def add_fp16_guards(model):
+    import torch
+    added = 0
+    for name, module in model.named_modules():
+        parts = name.split(".")
+        is_block = len(parts) > 1 and parts[-1].isdigit() and parts[-2] in ("layers", "blocks")
+        if (isinstance(module, torch.nn.Linear) or is_block) and not getattr(module, "_fp16_out_guard", False):
+            module.register_forward_hook(_guard_output)
+            module._fp16_out_guard = True
+            added += 1
+        if parts[-1] == "down_proj" and not getattr(module, "_fp16_in_guard", False):
+            module.register_forward_pre_hook(_guard_inputs)
+            module._fp16_in_guard = True
+            added += 1
+    return added
+
+
+def finite_rows(P, fallback):
+    P = np.asarray(P, dtype=np.float64)
+    bad = ~np.isfinite(P).all(1)
+    P[bad] = fallback
+    return P, int(bad.sum())
+
+
+def load_processor(model_id, padding_side):
+    from transformers import AutoProcessor
+    processor = AutoProcessor.from_pretrained(model_id)
+    processor.tokenizer.padding_side = padding_side
+    return processor
+
+
+def vision_tower(model):
+    for owner in (getattr(model, "model", None), model):
+        if owner is not None and getattr(owner, "visual", None) is not None:
+            return owner.visual
+    return None
+
+
+def largest(df, n=3):
+    return df.assign(area=[image_area(p) for p in df["path"]]).nlargest(n, "area").drop(columns="area")
+
+
+def stabilise(model, batches, device):
+    import torch
+    def finite():
+        with torch.no_grad():
+            for b in batches:
+                out = model(**{k: v.to(device) for k, v in b.items() if k != "labels"}, output_hidden_states=True, use_cache=False)
+                if not torch.isfinite(out.hidden_states[-1]).all():
+                    return False
+        return True
+    if finite():
+        print(f"forward pass finite on the {len(batches)} largest photos", flush=True)
+        return False
+    vt = vision_tower(model)
+    if vt is None:
+        raise RuntimeError("non-finite activations and no vision tower to upcast")
+    vt.float()
+    print("vision tower moved to fp32", flush=True)
+    if not finite():
+        raise RuntimeError("activations are still non-finite with an fp32 vision tower")
+    return True
+
+
+def lm_lora_targets(model, layer_fraction=1.0):
+    import torch
+    found = []
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear):
+            continue
+        if any(k in name for k in ("visual", "vision", "lm_head", "merger")):
+            continue
+        m = re.search(r"layers\.(\d+)\.", name)
+        if m and name.split(".")[-1] in LORA_PROJ:
+            found.append((int(m.group(1)), name))
+    if not found:
+        raise RuntimeError("no language-model projection layers found for LoRA")
+    n_layers = max(i for i, _ in found) + 1
+    first = int(round(n_layers * (1 - layer_fraction)))
+    return [n for i, n in found if i >= first], n_layers, first
+
+
+def add_lora(model, cfg):
+    from peft import LoraConfig, get_peft_model
+    model.config.use_cache = False
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    targets, n_layers, first = lm_lora_targets(model, cfg["layer_fraction"])
+    print(f"LoRA on {len(targets)} modules: decoder layers {first}-{n_layers - 1}, e.g. {targets[0]}", flush=True)
+    model = get_peft_model(model, LoraConfig(r=cfg["lora_r"], lora_alpha=cfg["lora_alpha"], lora_dropout=cfg["lora_dropout"],
+                                             target_modules=targets, bias="none"))
+    removed = 0
+    for module in model.modules():
+        for key, hook in list(module._forward_hooks.items()):
+            if getattr(hook, "__name__", "").startswith("make_inputs_require_grad"):
+                del module._forward_hooks[key]
+                removed += 1
+    print(f"input-gradient hooks removed: {removed}", flush=True)
+    add_fp16_guards(model)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
+    model.print_trainable_parameters()
+    info = dict(lora_modules=len(targets), lora_layers=f"{first}-{n_layers - 1}", hooks_removed=removed,
+                trainable_params=int(sum(p.numel() for p in model.parameters() if p.requires_grad)))
+    return model, info
+
+
+def fit_adapter(model, param_groups, dataset, collate, loss_fn, epochs, grad_accum, device, dtype, seed, tag):
+    import torch
+    from torch.utils.data import DataLoader
+    from transformers import get_cosine_schedule_with_warmup
+    params = [p for g in param_groups for p in g["params"]]
+    acc = [torch.zeros_like(p, dtype=torch.float32) for p in params]
+    opt = torch.optim.AdamW(param_groups, weight_decay=0.0)
+    n_steps = math.ceil(len(dataset) / grad_accum) * epochs
+    sched = get_cosine_schedule_with_warmup(opt, max(1, int(0.05 * n_steps)), n_steps)
+    use_amp = dtype != torch.float32
+    fp16 = dtype == torch.float16
+    scale = 2.0 ** 12 if fp16 else 1.0
+    gen = torch.Generator().manual_seed(seed)
+    loader = DataLoader(dataset, batch_size=1, shuffle=True, collate_fn=collate, num_workers=2, generator=gen)
+    step = bad_loss = bad_grad = clean = n_acc = 0
+    norm = torch.tensor(0.0)
+    losses, t0 = [], time.time()
+    reset_peak()
+    model.train()
+    for epoch in range(epochs):
+        for i, batch in enumerate(loader):
+            batch = {k: v.to(device) for k, v in batch.items()}
+            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                loss = loss_fn(model, batch)
+            if torch.isfinite(loss):
+                (loss.float() * scale).backward()
+                grads = [p.grad for p in params if p.grad is not None]
+                if grads and bool(torch.isfinite(torch.stack([g.float().norm() for g in grads])).all()):
+                    for a, p in zip(acc, params):
+                        if p.grad is not None:
+                            a.add_(p.grad.float(), alpha=1.0 / scale)
+                    n_acc += 1
+                    losses.append(loss.item())
+                    clean += 1
+                    if fp16 and clean % 200 == 0:
+                        scale = min(scale * 2, 2.0 ** 16)
+                else:
+                    bad_grad += 1
+                    scale = max(scale / 2, 1.0)
+            else:
+                bad_loss += 1
+            for p in params:
+                p.grad = None
+            if (i + 1) % grad_accum and i + 1 != len(loader):
+                continue
+            if n_acc:
+                for a, p in zip(acc, params):
+                    p.grad = (a / n_acc).to(p.dtype)
+                norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                opt.step()
+            sched.step()
+            for a in acc:
+                a.zero_()
+            for p in params:
+                p.grad = None
+            n_acc = 0
+            step += 1
+            if step % 10 == 0 or step == n_steps:
+                print(json.dumps({"step": f"{step}/{n_steps}", "epoch": round(epoch + (i + 1) / len(loader), 2),
+                                  "loss": round(float(np.mean(losses[-10 * grad_accum:])), 4) if losses else None,
+                                  "grad_norm": round(float(norm), 4), "lr": float(f"{sched.get_last_lr()[0]:.3g}"),
+                                  "scale": scale, "dropped": bad_loss + bad_grad, "min": round((time.time() - t0) / 60, 1)}), flush=True)
+    seconds = time.time() - t0
+    seen = len(dataset) * epochs
+    print(f"{tag}: {step} optimizer steps, {bad_loss + bad_grad} of {seen} samples dropped "
+          f"({bad_loss} non-finite losses, {bad_grad} non-finite gradients), {seconds / 60:.1f} min", flush=True)
+    q = max(1, len(losses) // 4)
+    stats = dict(rows=len(dataset), epochs=epochs, steps=step, samples=seen, nonfinite_losses=bad_loss, nonfinite_grads=bad_grad,
+                 loss_first_quarter=round(float(np.mean(losses[:q])), 4) if losses else None,
+                 loss_last_quarter=round(float(np.mean(losses[-q:])), 4) if losses else None,
+                 final_scale=scale, train_seconds=round(seconds, 1),
+                 sec_per_row_epoch=round(seconds / max(1, seen), 3), peak_gb=peak_gb())
+    model.eval()
+    return model, stats
+
+
+def text_hidden_size(model):
+    cfg = model.config
+    return cfg.get_text_config().hidden_size if hasattr(cfg, "get_text_config") else cfg.hidden_size
+
+
+def map3(y, scores):
+    top = np.argsort(-scores, axis=1)[:, :3]
+    return float(((top == np.asarray(y)[:, None]) * np.array([1, 1 / 2, 1 / 3])).sum(1).mean())
+
+
+def softmax(x):
+    x = x - x.max(1, keepdims=True)
+    e = np.exp(x)
+    return e / e.sum(1, keepdims=True)
+
+##### CELL 7 [code] #####
+os.environ["SMOKE_TEST"] = "1" if SMOKE_TEST else "0"
+from common import *
+print("smoke test" if SMOKE_TEST else "full run", "| work dir:", WORK_DIR)
+DATA_FILES = sorted(os.listdir(DATA_DIR)) + [f"competition_data/{f}" for f in sorted(os.listdir(COMP_DIR))]
+print("data folder:", DATA_FILES)
+for p in (TAXONOMY_PATH, SAMPLE_SUB_PATH, TRAIN_IMG_DIR, TEST_IMG_DIR):
+    assert os.path.exists(p), p
+os.makedirs(WORK_DIR, exist_ok=True)
+os.makedirs(f"{WORK_DIR}/logs", exist_ok=True)
+seed_everything()
+
+##### CELL 8 [markdown] #####
+## Folds and label space
+
+The label space is the 75 taxonomy codes plus `NONE`, in a fixed order shared by every model. Two codes never appear as a root in train (`NOT-02`, `PRO-03`). They stay in the label space and simply receive little probability.
+
+Folds are stratified on `root_code`. Codes with fewer than four examples are pooled into one stratum so that the split is defined. Questions are deliberately not grouped: the test set shares its questions with train, and the folds should reproduce that.
+
+##### CELL 9 [code] #####
+train, test, tax, LABELS = load_data()
+K = len(LABELS)
+NONE_IDX = LABELS.index("NONE")
+
+counts = train["root_code"].value_counts()
+strata = train["root_code"].where(train["root_code"].map(counts) >= N_FOLDS, "RARE")
+skf = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+train["fold"] = -1
+for k, (_, va) in enumerate(skf.split(train, strata)):
+    train.loc[train.index[va], "fold"] = k
+train[["trace_id", "fold"]].to_csv(f"{WORK_DIR}/folds.csv", index=False)
+
+print(f"{len(train)} train rows, {len(test)} test rows, {K} labels "
+      f"({len(tax)} taxonomy codes, {train['root_code'].nunique()} distinct root codes in train)")
+assert set(train["root_code"]) <= set(LABELS)
+pd.crosstab(train["fold"], train["root_code"].eq("NONE"), margins=True).rename(columns={True: "NONE", False: "misconception"})
+
+##### CELL 10 [markdown] #####
+## Pipeline A — read, then diagnose
+
+### A1. The reader
+
+Qwen2.5-VL-3B-Instruct is fine-tuned with LoRA to turn a photo into a transcription in the format of the training annotations (`L1 | ...`). The question text goes into the prompt as well, because knowing what was asked helps to read ambiguous digits and symbols.
+
+The diagnoser in A2 has to be trained on transcriptions of the same quality as those it will see on test, which are machine-read and imperfect. Train therefore gets out-of-sample transcriptions. Rows are split into two halves along the folds (folds 0/2 and 1/3). A reader trained on one half transcribes the other half, plus half of the test set, so each test row is read once.
+
+- **LoRA**: rank 16 on every attention and MLP projection of the 36 decoder layers. The vision encoder stays frozen.
+- **Training**: two epochs, batch 1 with 8 gradient-accumulation steps, learning rate 2e-4.
+- **Loss**: on the transcription tokens only; the prompt and image tokens are masked.
+- **Decoding**: greedy, with a light repetition penalty, 24 photos per batch. A batch runs until its longest transcription is finished, so rows are ordered by the average transcription length of their question. The token limit is the 99th percentile of training transcription lengths plus 15%, capped at 448.
+
+##### CELL 11 [code] #####
+%%writefile reader.py
+import gc, time
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import Dataset
+from common import *
+
+INSTRUCTION = ("Transcribe the student's handwritten working in the photo, line by line and exactly as written. "
+               "Write one line per step as 'L1 | ...', 'L2 | ...'. Describe crossed-out parts, tables or drawings briefly in [brackets].")
+
+
+def messages(question, target=None):
+    msgs = [{"role": "user", "content": [{"type": "image"},
+                                         {"type": "text", "text": f"{INSTRUCTION}\n\nQuestion:\n{clip(question, 600)}"}]}]
+    if target is not None:
+        msgs.append({"role": "assistant", "content": [{"type": "text", "text": target}]})
+    return msgs
+
+
+class ReaderSet(Dataset):
+    def __init__(self, df):
+        self.rows = df[["path", "question_text", "transcription_steps"]].values.tolist()
+    def __len__(self):
+        return len(self.rows)
+    def __getitem__(self, i):
+        return self.rows[i]
+
+
+class ReaderCollator:
+    def __init__(self, processor):
+        self.processor = processor
+    def __call__(self, batch):
+        path, question, target = batch[0]
+        image = load_image(path, READER["max_pixels"])
+        target = clip(target, READER["max_target_chars"])
+        prompt = self.processor.apply_chat_template(messages(question), tokenize=False, add_generation_prompt=True)
+        full = self.processor.apply_chat_template(messages(question, target), tokenize=False)
+        enc = self.processor(text=[full], images=[image], return_tensors="pt")
+        n_prompt = self.processor(text=[prompt], images=[image], return_tensors="pt")["input_ids"].shape[1]
+        labels = enc["input_ids"].clone()
+        labels[:, :n_prompt] = -100
+        enc["labels"] = labels
+        return dict(enc)
+
+
+def lm_loss(model, batch):
+    return model(**batch, use_cache=False).loss
+
+
+def train_reader(df, device, dtype, seed):
+    t0 = time.time()
+    processor = load_processor(VLM_ID, "right")
+    collate = ReaderCollator(processor)
+    model = load_vlm(VLM_ID, dtype, device)
+    vision_fp32 = stabilise(model, [collate([r]) for r in ReaderSet(largest(df)).rows], device)
+    model, info = add_lora(model, READER)
+    setup_seconds = time.time() - t0
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    model, stats = fit_adapter(model, [{"params": trainable, "lr": READER["lr"]}], ReaderSet(df), collate, lm_loss,
+                               READER["epochs"], READER["grad_accum"], device, dtype, seed, "reader")
+    model = model.merge_and_unload()
+    add_fp16_guards(model)
+    model.gradient_checkpointing_disable()
+    model.config.use_cache = True
+    model.eval()
+    return model, processor, dict(info, **stats, vision_fp32=vision_fp32, setup_seconds=round(setup_seconds, 1))
+
+
+@torch.no_grad()
+class GenCollator:
+    def __init__(self, processor):
+        self.processor = processor
+    def __call__(self, batch):
+        prompts = [self.processor.apply_chat_template(messages(q), tokenize=False, add_generation_prompt=True) for _, q in batch]
+        images = [load_image(p, READER["max_pixels"]) for p, _ in batch]
+        return dict(self.processor(text=prompts, images=images, padding=True, return_tensors="pt"))
+
+
+def transcribe(model, processor, df, max_new_tokens):
+    from torch.utils.data import DataLoader
+    processor.tokenizer.padding_side = "left"
+    df = df.sort_values(["len_hint", "trace_id"])
+    loader = DataLoader(df[["path", "question_text"]].values.tolist(), batch_size=READER["gen_batch"], shuffle=False,
+                        collate_fn=GenCollator(processor), num_workers=2)
+    out, n_tokens, t0 = [], [], time.time()
+    pad = processor.tokenizer.pad_token_id
+    reset_peak()
+    for b, enc in enumerate(loader):
+        enc = {k: v.to(model.device) for k, v in enc.items()}
+        gen = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False, repetition_penalty=1.05,
+                             remove_invalid_values=True, pad_token_id=pad)
+        new = gen[:, enc["input_ids"].shape[1]:]
+        out += processor.batch_decode(new, skip_special_tokens=True)
+        n_tokens += (new != pad).sum(1).tolist()
+        if b % 25 == 0:
+            print(f"  transcribed {len(out)}/{len(df)} ({time.time() - t0:.0f}s)", flush=True)
+    texts = [t.strip() for t in out]
+    seconds = time.time() - t0
+    stats = dict(rows=len(df), seconds=round(seconds, 1), sec_per_row=round(seconds / max(1, len(df)), 3), peak_gb=peak_gb(),
+                 max_new_tokens=max_new_tokens, mean_new_tokens=round(float(np.mean(n_tokens)), 1),
+                 truncated_rate=round(float(np.mean([n >= max_new_tokens for n in n_tokens])), 3),
+                 empty_rate=round(float(np.mean([len(t) == 0 for t in texts])), 3),
+                 line_format_rate=round(float(np.mean([t.startswith("L1") for t in texts])), 3),
+                 samples=[{"trace_id": a, "text": b[:300]} for a, b in list(zip(df["trace_id"], texts))[:: max(1, len(texts) // 3)][:3]])
+    return pd.DataFrame({"trace_id": df["trace_id"].values, "reader_text": texts}), stats
+
+
+def main():
+    seed_everything()
+    device, dtype = torch_setup()
+    train, test, _, _ = load_data(require_folds=True)
+    train["half"] = train["fold"] % 2
+    test["half"] = np.arange(len(test)) % 2
+    gold_len = train["transcription_steps"].fillna("").map(lambda t: len(clip(t, READER["max_target_chars"])))
+    by_question = gold_len.groupby(train["question_id"]).mean()
+    for df in (train, test):
+        df["len_hint"] = df["question_id"].map(by_question).fillna(gold_len.median())
+    for h in (0, 1):
+        p_tr, p_te = f"{WORK_DIR}/reader_train_h{h}.csv", f"{WORK_DIR}/reader_test_h{h}.csv"
+        if os.path.exists(p_tr) and os.path.exists(p_te):
+            print(f"half {h}: already done", flush=True)
+            continue
+        t0 = time.time()
+        seed_everything(SEED + h)
+        print(f"half {h}: training reader on {(train.half != h).sum()} rows", flush=True)
+        model, processor, stats = train_reader(train[train.half != h], device, dtype, SEED + h)
+        save_diag("reader", f"train_half{h}", stats)
+        print(f"half {h}: trained in {(time.time() - t0) / 60:.1f} min", flush=True)
+        targets = [clip(t, READER["max_target_chars"]) for t in train.loc[train.half != h, "transcription_steps"]]
+        n_target = [len(processor.tokenizer(t)["input_ids"]) for t in targets]
+        max_new = int(min(READER["max_new_tokens"], np.percentile(n_target, 99) * 1.15 + 16))
+        print(f"half {h}: generating up to {max_new} new tokens (99th percentile of target length {np.percentile(n_target, 99):.0f})", flush=True)
+        for split, df, p in (("train", train, p_tr), ("test", test, p_te)):
+            out, gstats = transcribe(model, processor, df[df.half == h], max_new)
+            out.to_csv(p, index=False)
+            if split == "train":
+                ratio = out.merge(train[["trace_id", "transcription_steps"]], on="trace_id")
+                ratio = ratio["reader_text"].fillna("").str.len() / ratio["transcription_steps"].fillna("").str.len().clip(lower=1)
+                gstats["runaway_rate"] = round(float((ratio > 2.5).mean()), 3)
+            save_diag("reader", f"generate_{split}_half{h}", gstats)
+        print(f"half {h}: done in {(time.time() - t0) / 60:.1f} min", flush=True)
+        del model, processor
+        gc.collect(); torch.cuda.empty_cache()
+    for split in ("train", "test"):
+        pd.concat([pd.read_csv(f"{WORK_DIR}/reader_{split}_h{h}.csv") for h in (0, 1)]).to_csv(f"{WORK_DIR}/reader_{split}.csv", index=False)
+    print("reader finished", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+
+##### CELL 12 [markdown] #####
+### A2. The diagnoser
+
+`microsoft/mdeberta-v3-base` is fully fine-tuned as a 76-way classifier, with fp32 weights and fp16 mixed precision. mDeBERTa is multilingual, which matters here because the questions and most of the working are in Indonesian. The input is a pair:
+
+- first segment: grade, topic, question and answer key;
+- second segment: the transcription.
+
+Each training fold uses two copies of every row: the reader's out-of-sample transcription and the human one. The model sees the noise it will meet on test and also the clean signal. Validation and test predictions only ever use reader transcriptions. The model is trained for 10 epochs on each of the 4 folds; the test prediction is the average of the 4 fold models.
+
+##### CELL 13 [code] #####
+%%writefile diagnoser.py
+import math, time
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import Dataset
+from transformers import AutoTokenizer, AutoModelForSequenceClassification, DataCollatorWithPadding, Trainer, TrainingArguments
+from common import *
+
+
+class PairSet(Dataset):
+    def __init__(self, enc, labels=None):
+        self.enc, self.labels = enc, labels
+    def __len__(self):
+        return len(self.enc["input_ids"])
+    def __getitem__(self, i):
+        item = {k: v[i] for k, v in self.enc.items()}
+        if self.labels is not None:
+            item["labels"] = int(self.labels[i])
+        return item
+
+
+def main():
+    seed_everything()
+    device, dtype = torch_setup()
+    train, test, _, labels = load_data(require_folds=True)
+    K = len(labels)
+    train = train.merge(pd.read_csv(f"{WORK_DIR}/reader_train.csv"), on="trace_id", how="left")
+    test = test.merge(pd.read_csv(f"{WORK_DIR}/reader_test.csv"), on="trace_id", how="left")
+    for df in (train, test):
+        df["reader_text"] = df["reader_text"].fillna("")
+        df["context"] = [context_text(r) for r in df.itertuples()]
+
+    tok = AutoTokenizer.from_pretrained(TEXT_ID)
+    encode = lambda a, b: tok(list(a), list(b), truncation="longest_first", max_length=DIAGNOSER["max_len"])
+    test_ds = PairSet(encode(test["context"], test["reader_text"]))
+
+    oof, test_pred = np.zeros((len(train), K), np.float32), np.zeros((len(test), K), np.float32)
+    for k in range(N_FOLDS):
+        path = f"{WORK_DIR}/diag_fold{k}.npz"
+        va = (train["fold"] == k).values
+        if not os.path.exists(path):
+            t0 = time.time()
+            seed_everything(SEED + k)
+            tr = train[~va]
+            a, b, y = list(tr["context"]), list(tr["reader_text"]), list(tr["label"])
+            if DIAGNOSER["add_gold"]:
+                a, b, y = a + list(tr["context"]), b + list(tr["transcription_steps"]), y + list(tr["label"])
+            tr_ds = PairSet(encode(a, b), np.array(y))
+            va_ds = PairSet(encode(train.loc[va, "context"], train.loc[va, "reader_text"]))
+
+            reset_peak()
+            model = AutoModelForSequenceClassification.from_pretrained(TEXT_ID, num_labels=K, ignore_mismatched_sizes=True,
+                                                                       **dtype_kwarg(torch.float32))
+            steps = math.ceil(len(tr_ds) / DIAGNOSER["batch"]) * DIAGNOSER["epochs"]
+            args = TrainingArguments(
+                output_dir=f"{WORK_DIR}/tmp_diag", per_device_train_batch_size=DIAGNOSER["batch"],
+                per_device_eval_batch_size=32, num_train_epochs=DIAGNOSER["epochs"], learning_rate=DIAGNOSER["lr"],
+                lr_scheduler_type="cosine", warmup_steps=int(0.1 * steps), weight_decay=0.01, logging_steps=10 if SMOKE_TEST else 50,
+                save_strategy="no", report_to="none", disable_tqdm=True, seed=SEED + k, **precision_flags(dtype))
+            trainer = Trainer(model=model, args=args, train_dataset=tr_ds, data_collator=DataCollatorWithPadding(tok))
+            t1 = time.time()
+            trainer.train()
+            train_seconds = time.time() - t1
+            freq = (np.bincount(tr["label"], minlength=K) + 0.5) / (len(tr) + 0.5 * K)
+            p_va, bad_va = finite_rows(softmax(trainer.predict(va_ds).predictions.astype(np.float64)), freq)
+            p_te, bad_te = finite_rows(softmax(trainer.predict(test_ds).predictions.astype(np.float64)), freq)
+            np.savez(path, va=p_va, te=p_te)
+            score = map3(train.loc[va, "label"], p_va)
+            print(f"fold {k}: MAP@3 {score:.4f} ({(time.time() - t0) / 60:.1f} min)", flush=True)
+            losses = [x["loss"] for x in trainer.state.log_history if "loss" in x]
+            save_diag("diagnoser", f"fold{k}", dict(pairs=len(tr_ds), epochs=DIAGNOSER["epochs"], map3=round(score, 4),
+                      train_seconds=round(train_seconds, 1), sec_per_pair_epoch=round(train_seconds / (len(tr_ds) * DIAGNOSER["epochs"]), 4),
+                      fold_seconds=round(time.time() - t0, 1), peak_gb=peak_gb(), param_dtype=str(next(model.parameters()).dtype),
+                      loss_first=losses[0] if losses else None, loss_last=losses[-1] if losses else None,
+                      nan_loss=bool(any(not np.isfinite(x) for x in losses)), nonfinite_rows=bad_va + bad_te))
+            del model, trainer
+            torch.cuda.empty_cache()
+        z = np.load(path)
+        oof[va] = z["va"]
+        test_pred += z["te"] / N_FOLDS
+    np.save(f"{WORK_DIR}/A_oof.npy", oof)
+    np.save(f"{WORK_DIR}/A_test.npy", test_pred)
+    print(f"diagnoser finished: OOF MAP@3 {map3(train['label'], oof):.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+
+##### CELL 14 [markdown] #####
+## Pipeline B — end-to-end VLM classifier
+
+The same Qwen2.5-VL-3B sees the photo together with grade, topic, question and answer key, and a linear head classifies its final hidden state.
+
+- **Pooled representation**: the last prompt token (the start of the assistant turn), where the model has attended to the whole image and question.
+- **Logits**: only the final position's language-model logits are computed (`logits_to_keep=1`), which avoids a 151k-vocabulary projection over every token.
+- **LoRA**: on the upper half of the decoder layers (18–35). Backpropagation stops at layer 18, so the lower half of the network and the vision tower only ever run forward.
+- **Head**: LayerNorm, dropout and a linear layer, in fp32. The hidden states of Qwen2.5 have a large and uneven scale, and the LayerNorm puts them on a common one before the linear layer. The bias starts at the log class frequencies of the training fold and the weights start near zero. The first predictions are therefore the class prior, and training moves away from it only where the image gives a reason to.
+- **Learning rates and loss**: 5e-4 for the head and 1e-4 for the adapters, two epochs, label smoothing 0.05.
+- **Folds**: the 4 folds give the out-of-fold predictions the stackers need. Validation and test photos are scored in batches of 8, left-padded so the last position is always the final prompt token.
+
+Nothing is transcribed in this pipeline. Its errors should differ from those of Pipeline A, which is the point of having both.
+
+##### CELL 15 [code] #####
+%%writefile vlm_classifier.py
+import gc, inspect, math, time
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+from common import *
+
+TASK = "Read the student's handwritten working in the photo. Identify the root misconception behind it, or NONE if the working has no major error."
+
+
+class ClsSet(Dataset):
+    def __init__(self, df, with_labels=True):
+        self.rows = [(r.path, f"{context_text(r)}\n\n{TASK}", int(r.label) if with_labels else -1) for r in df.itertuples()]
+    def __len__(self):
+        return len(self.rows)
+    def __getitem__(self, i):
+        return self.rows[i]
+
+
+class ClsCollator:
+    def __init__(self, processor):
+        self.processor = processor
+    def __call__(self, batch):
+        prompts, images, labels = [], [], []
+        for path, text, label in batch:
+            msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}]
+            prompts.append(self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+            images.append(load_image(path, CLASSIFIER["max_pixels"]))
+            labels.append(label)
+        enc = dict(self.processor(text=prompts, images=images, padding=True, return_tensors="pt"))
+        if min(labels) >= 0:
+            enc["labels"] = torch.tensor(labels)
+        return enc
+
+
+class VLMClassifier(nn.Module):
+    def __init__(self, backbone, hidden, log_prior, keep_last):
+        super().__init__()
+        self.backbone = backbone
+        self.head = nn.Sequential(nn.LayerNorm(hidden), nn.Dropout(0.1), nn.Linear(hidden, len(log_prior)))
+        nn.init.normal_(self.head[-1].weight, std=0.1 / math.sqrt(hidden))
+        with torch.no_grad():
+            self.head[-1].bias.copy_(torch.as_tensor(log_prior, dtype=torch.float32))
+        self.extra = {"logits_to_keep": 1} if keep_last else {}
+
+    def forward(self, labels=None, **batch):
+        out = self.backbone(**batch, output_hidden_states=True, use_cache=False, **self.extra)
+        pooled = out.hidden_states[-1][:, -1, :]
+        with torch.autocast(device_type=pooled.device.type, enabled=False):
+            logits = self.head(pooled.float())
+        loss = None
+        if labels is not None:
+            loss = F.cross_entropy(logits, labels, label_smoothing=CLASSIFIER["label_smoothing"])
+        return {"loss": loss, "logits": logits}
+
+
+def cls_loss(model, batch):
+    return model(**batch)["loss"]
+
+
+def build(log_prior, device, dtype, check_batches):
+    backbone = load_vlm(VLM_ID, dtype, device)
+    vision_fp32 = stabilise(backbone, check_batches, device)
+    keep_last = "logits_to_keep" in inspect.signature(type(backbone).forward).parameters
+    hidden = text_hidden_size(backbone)
+    backbone, info = add_lora(backbone, CLASSIFIER)
+    return VLMClassifier(backbone, hidden, log_prior, keep_last).to(device), dict(info, vision_fp32=vision_fp32, logits_to_keep=keep_last)
+
+
+@torch.no_grad()
+def predict(model, processor, df, device, dtype, fallback):
+    from torch.utils.data import DataLoader
+    model.eval()
+    reset_peak()
+    bs = CLASSIFIER["pred_batch"]
+    order = np.argsort([image_area(p) for p in df["path"]])
+    rows = ClsSet(df.iloc[order], with_labels=False).rows
+    loader = DataLoader(rows, batch_size=bs, shuffle=False, collate_fn=ClsCollator(processor), num_workers=2)
+    probs = np.zeros((len(df), model.head[-1].out_features), np.float64)
+    for b, enc in enumerate(loader):
+        enc = {k: v.to(device) for k, v in enc.items()}
+        with torch.autocast(device_type=device.type, dtype=dtype, enabled=dtype != torch.float32):
+            logits = model(**enc)["logits"]
+        probs[order[b * bs:(b + 1) * bs]] = torch.softmax(logits.float(), -1).cpu().numpy()
+    return finite_rows(probs, fallback)
+
+
+def main():
+    seed_everything()
+    device, dtype = torch_setup()
+    train, test, _, labels = load_data(require_folds=True)
+    K = len(labels)
+    oof, test_pred = np.zeros((len(train), K), np.float32), np.zeros((len(test), K), np.float32)
+    for k in range(N_FOLDS):
+        path = f"{WORK_DIR}/vlm_fold{k}.npz"
+        va = (train["fold"] == k).values
+        if not os.path.exists(path):
+            t0 = time.time()
+            seed_everything(SEED + k)
+            tr = train[~va]
+            processor = load_processor(VLM_ID, "left")
+            collate = ClsCollator(processor)
+            log_prior = np.log((np.bincount(tr["label"], minlength=K) + 0.5) / (len(tr) + 0.5 * K))
+            model, info = build(log_prior, device, dtype, [collate([r]) for r in ClsSet(largest(tr)).rows])
+            setup_seconds = time.time() - t0
+            lora = [p for p in model.backbone.parameters() if p.requires_grad]
+            groups = [{"params": lora, "lr": CLASSIFIER["lr"]}, {"params": list(model.head.parameters()), "lr": CLASSIFIER["head_lr"]}]
+            model, stats = fit_adapter(model, groups, ClsSet(tr), collate, cls_loss, CLASSIFIER["epochs"], CLASSIFIER["grad_accum"],
+                                       device, dtype, SEED + k, f"classifier fold {k}")
+            print(f"fold {k}: trained in {(time.time() - t0) / 60:.1f} min", flush=True)
+
+            t1 = time.time()
+            prior_p = np.exp(log_prior) / np.exp(log_prior).sum()
+            p_va, bad_va = predict(model, processor, train[va], device, dtype, prior_p)
+            p_te, bad_te = predict(model, processor, test, device, dtype, prior_p)
+            pred_seconds = time.time() - t1
+            np.savez(path, va=p_va, te=p_te)
+            score = map3(train.loc[va, "label"], p_va)
+            print(f"fold {k}: MAP@3 {score:.4f} ({(time.time() - t0) / 60:.1f} min)", flush=True)
+            entropy = lambda P: float(-(P * np.log(P + 1e-9)).sum(1).mean())
+            save_diag("classifier", f"fold{k}", dict(info, **stats, setup_seconds=round(setup_seconds, 1), map3=round(score, 4),
+                      pred_rows=len(p_va) + len(p_te), pred_sec_per_row=round(pred_seconds / (len(p_va) + len(p_te)), 3), pred_peak_gb=peak_gb(),
+                      distinct_top1_val=int(len(np.unique(p_va.argmax(1)))), distinct_top1_test=int(len(np.unique(p_te.argmax(1)))),
+                      none_top1_share_test=round(float((p_te.argmax(1) == K - 1).mean()), 3),
+                      mean_entropy_test=round(entropy(p_te), 3), uniform_entropy=round(float(np.log(K)), 3),
+                      nonfinite_rows=bad_va + bad_te))
+            del model, processor
+            gc.collect(); torch.cuda.empty_cache()
+        z = np.load(path)
+        oof[va] = z["va"]
+        test_pred += z["te"] / N_FOLDS
+    np.save(f"{WORK_DIR}/B_oof.npy", oof)
+    np.save(f"{WORK_DIR}/B_test.npy", test_pred)
+    print(f"VLM classifier finished: OOF MAP@3 {map3(train['label'], oof):.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+
+##### CELL 16 [markdown] #####
+### Checking the LoRA targets before training
+
+The model skeleton is built on the `meta` device from its config alone, so no weights are loaded. The cell lists which linear layers each pipeline adapts and confirms that nothing in the vision encoder is touched.
+
+##### CELL 17 [code] #####
+from transformers import AutoConfig, AutoModelForImageTextToText
+
+with torch.device("meta"):
+    skeleton = AutoModelForImageTextToText.from_config(AutoConfig.from_pretrained(VLM_ID))
+
+all_linear = [n for n, m in skeleton.named_modules() if isinstance(m, torch.nn.Linear)]
+vision_linear = [n for n in all_linear if "visual" in n]
+for name, cfg in [("reader", READER), ("classifier", CLASSIFIER)]:
+    targets, n_layers, first = lm_lora_targets(skeleton, cfg["layer_fraction"])
+    assert not any("visual" in t for t in targets)
+    print(f"{name:<10}: {len(targets)} target modules, decoder layers {first}-{n_layers - 1}")
+print(f"\nlinear layers in the model: {len(all_linear)}, of which in the vision encoder: {len(vision_linear)}")
+print("vision projections sharing a name with LM ones:",
+      sorted({n.split('.')[-1] for n in vision_linear} & set(LORA_PROJ)))
+print("example targets:", lm_lora_targets(skeleton, 1.0)[0][:7])
+del skeleton
+
+##### CELL 18 [markdown] #####
+## Running the two pipelines
+
+With two GPUs, Pipeline A (reader then diagnoser) runs on GPU 0 while Pipeline B runs on GPU 1. Otherwise they run one after the other. Each script writes its results to `/kaggle/working/work` per stage and per fold, and skips anything already there, so an interrupted run picks up where it stopped. Progress goes to a log file per pipeline; the cell prints the latest line of each every 15 minutes. If a script stops with an error, the last lines of both logs are printed and saved with the stage records in `run_diagnostics.json`.
+
+##### CELL 19 [code] #####
+def launch(cmd, gpu, log):
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), TOKENIZERS_PARALLELISM="false", PYTHONUNBUFFERED="1")
+    return subprocess.Popen(["bash", "-c", cmd], env=env, stdout=open(log, "w"), stderr=subprocess.STDOUT)
+
+def last_line(log):
+    lines = [l for l in open(log).read().splitlines() if l.strip()]
+    return lines[-1][:150] if lines else ""
+
+PY = sys.executable
+JOBS = {"A": f"{PY} reader.py && {PY} diagnoser.py", "B": f"{PY} vlm_classifier.py"}
+LOGS = {j: f"{WORK_DIR}/logs/{j}.log" for j in JOBS}
+
+t0 = time.time()
+if N_GPU >= 2:
+    procs = {j: launch(cmd, i, LOGS[j]) for i, (j, cmd) in enumerate(JOBS.items())}
+else:
+    procs = {"AB": launch(f"({JOBS['A']}) > {LOGS['A']} 2>&1 && ({JOBS['B']}) > {LOGS['B']} 2>&1", 0, f"{WORK_DIR}/logs/AB.log")}
+
+last_report = 0
+while any(p.poll() is None for p in procs.values()):
+    time.sleep(20)
+    if time.time() - last_report > (120 if SMOKE_TEST else 900):
+        last_report = time.time()
+        print(f"[{(time.time() - t0) / 3600:.2f} h] " + " | ".join(f"{j}: {last_line(LOGS[j])}" for j in JOBS if os.path.exists(LOGS[j])))
+
+for j, p in procs.items():
+    if p.returncode != 0:
+        dump = {"failed_job": j, "exit_code": p.returncode, "data_files": DATA_FILES,
+                "versions": {"torch": torch.__version__, "transformers": transformers.__version__, "peft": peft.__version__},
+                "stages": {os.path.basename(f): json.load(open(f)) for f in glob.glob(f"{WORK_DIR}/diag_*.json")},
+                "log_tails": {os.path.basename(f): open(f, errors="ignore").read().splitlines()[-80:] for f in glob.glob(f"{WORK_DIR}/logs/*.log")}}
+        json.dump(dump, open("/kaggle/working/run_diagnostics.json", "w"), indent=1, default=str)
+        for log in LOGS.values():
+            if os.path.exists(log):
+                print(f"\n--- {log}\n" + "\n".join(open(log, errors="ignore").read().splitlines()[-60:]))
+        raise RuntimeError(f"job {j} exited with code {p.returncode}; details in run_diagnostics.json")
+print(f"both pipelines finished in {(time.time() - t0) / 3600:.2f} h")
+
+##### CELL 20 [code] #####
+for j in JOBS:
+    lines = open(LOGS[j]).read().splitlines()
+    keep = [l for l in lines if any(k in l for k in ("LoRA on", "hooks removed", "trainable", "optimizer steps", "fold", "half", "finished", "finite", "fp32", "generating up to"))]
+    print(f"--- {j}\n" + "\n".join(keep))
+
+##### CELL 21 [markdown] #####
+## Training summary
+
+Every stage records what it did, and the three tables below gather those records.
+
+- **Training runs**: time, peak GPU memory, samples dropped for non-finite values, and the mean loss over the first and last quarter of training.
+- **Reader output**: speed, length of the generated transcriptions, how often the token limit was reached, and how often a transcription ran to more than 2.5 times the length of the human one.
+- **Predictions**: per-fold MAP@3, the number of rows that fell back to the prior, and how varied the test predictions are.
+
+The tables are also saved to `run_summary.json`.
+
+##### CELL 22 [code] #####
+def stage_records(stage):
+    p = f"{WORK_DIR}/diag_{stage}.json"
+    return json.load(open(p)) if os.path.exists(p) else {}
+
+R, G, C = (stage_records(s) for s in ("reader", "diagnoser", "classifier"))
+loss_trend = lambda a, b: f"{a:.3f} -> {b:.3f}" if a is not None and b is not None else ""
+
+training = pd.DataFrame(
+    [{"run": f"reader {k[6:]}", "rows": x["rows"], "epochs": x["epochs"], "minutes": x["train_seconds"] / 60,
+      "dropped samples": x["nonfinite_losses"] + x["nonfinite_grads"],
+      "loss": loss_trend(x["loss_first_quarter"], x["loss_last_quarter"]), "peak GB": x["peak_gb"]}
+     for k, x in R.items() if k.startswith("train_")]
+    + [{"run": f"diagnoser {k}", "rows": x["pairs"], "epochs": x["epochs"], "minutes": x["train_seconds"] / 60,
+        "dropped samples": 0, "loss": loss_trend(x["loss_first"], x["loss_last"]), "peak GB": x["peak_gb"]}
+       for k, x in G.items()]
+    + [{"run": f"classifier {k}", "rows": x["rows"], "epochs": x["epochs"], "minutes": x["train_seconds"] / 60,
+        "dropped samples": x["nonfinite_losses"] + x["nonfinite_grads"],
+        "loss": loss_trend(x["loss_first_quarter"], x["loss_last_quarter"]), "peak GB": x["peak_gb"]}
+       for k, x in C.items()])
+
+generation = pd.DataFrame(
+    [{"split": k[9:], "rows": x["rows"], "minutes": x["seconds"] / 60, "s / row": x["sec_per_row"],
+      "mean new tokens": x["mean_new_tokens"], "token limit": x["max_new_tokens"], "hit the limit": x["truncated_rate"],
+      "runaway": x.get("runaway_rate", np.nan), "'L1 |' format": x["line_format_rate"], "peak GB": x["peak_gb"]}
+     for k, x in R.items() if k.startswith("generate_")])
+
+predictions = pd.DataFrame(
+    [{"model": f"diagnoser {k}", "MAP@3": x["map3"], "fallback rows": x["nonfinite_rows"]} for k, x in G.items()]
+    + [{"model": f"classifier {k}", "MAP@3": x["map3"], "fallback rows": x["nonfinite_rows"],
+        "distinct top-1 codes (test)": x["distinct_top1_test"], "NONE top-1 share (test)": x["none_top1_share_test"]}
+       for k, x in C.items()])
+
+for title, table in (("training runs", training), ("reader output", generation), ("predictions", predictions)):
+    print(title)
+    display(table.round(3))
+
+run_summary = {"versions": {"torch": torch.__version__, "transformers": transformers.__version__, "peft": peft.__version__},
+               "gpus": [torch.cuda.get_device_name(i) for i in range(N_GPU)], "smoke_test": SMOKE_TEST,
+               "training": training.to_dict("records"), "generation": generation.to_dict("records"),
+               "predictions": predictions.to_dict("records")}
+
+if SMOKE_TEST:
+    n_tr_full, n_te_full = len(pd.read_csv(f"{DATA_DIR}/train.csv")), len(pd.read_csv(f"{DATA_DIR}/test.csv"))
+    fold_rows = n_tr_full * (N_FOLDS - 1) / N_FOLDS
+    mean_of = lambda d, prefix, key: float(np.mean([x[key] for k, x in d.items() if k.startswith(prefix)]))
+    reader_h = (2 * (mean_of(R, "train_", "setup_seconds") + mean_of(R, "train_", "sec_per_row_epoch") * n_tr_full / 2 * FULL_EPOCHS["reader"])
+                + mean_of(R, "generate_", "sec_per_row") * (n_tr_full + n_te_full)) / 3600
+    diag_h = N_FOLDS * (mean_of(G, "fold", "sec_per_pair_epoch") * 2 * fold_rows * FULL_EPOCHS["diagnoser"] + 60) / 3600
+    cls_h = N_FOLDS * (mean_of(C, "fold", "setup_seconds") + mean_of(C, "fold", "sec_per_row_epoch") * fold_rows * FULL_EPOCHS["classifier"]
+                       + mean_of(C, "fold", "pred_sec_per_row") * (n_tr_full / N_FOLDS + n_te_full)) / 3600
+    total_h = max(reader_h + diag_h, cls_h) if N_GPU >= 2 else reader_h + diag_h + cls_h
+    run_summary["estimated_full_run_hours"] = {"pipeline A": round(reader_h + diag_h, 2), "pipeline B": round(cls_h, 2), "total": round(total_h, 2)}
+    print("estimated full run (hours):", run_summary["estimated_full_run_hours"])
+
+json.dump(run_summary, open("/kaggle/working/run_summary.json", "w"), indent=1, default=str)
+
+##### CELL 23 [markdown] #####
+## Reader quality
+
+Character error rate of the out-of-sample transcriptions against the human ones, over all training rows. It is computed after normalising whitespace and dropping the bracketed annotator notes, which describe rather than transcribe. This is an upper bound on how much the diagnoser can rely on reading.
+
+##### CELL 24 [code] #####
+from rapidfuzz.distance import Levenshtein
+
+reader_tr = pd.read_csv(f"{WORK_DIR}/reader_train.csv")
+train = train.drop(columns=["reader_text"], errors="ignore").merge(reader_tr, on="trace_id", how="left")
+norm = lambda s: re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", "", str(s))).strip()
+gold, read = train["transcription_steps"].map(norm), train["reader_text"].fillna("").map(norm)
+train["cer"] = [Levenshtein.distance(a, b) / max(1, len(a)) for a, b in zip(gold, read)]
+
+print(train["cer"].describe(percentiles=[.25, .5, .75, .9]).round(3).to_string())
+print("\nmedian CER by grade:", train.groupby("grade")["cer"].median().round(3).to_dict())
+fig, ax = plt.subplots(figsize=(7, 2.8))
+ax.hist(train["cer"].clip(upper=1.5), bins=40, color="#4C72B0"); ax.set_title("character error rate of the reader (clipped at 1.5)")
+plt.tight_layout(); plt.show()
+
+##### CELL 25 [code] #####
+for _, r in train.sort_values("cer").iloc[[len(train) // 4, len(train) // 2, 3 * len(train) // 4]].iterrows():
+    print(f"[{r.trace_id}] CER {r.cer:.2f} | root {r.root_code}")
+    print("HUMAN :", str(r.transcription_steps)[:400].replace("\n", " / "))
+    print("READER:", str(r.reader_text)[:400].replace("\n", " / "))
+    print("-" * 110)
+
+##### CELL 26 [markdown] #####
+## Out-of-fold predictions and the prior
+
+The question prior is smoothed hierarchically: a question's code counts are shrunk toward its topic's distribution, which is itself shrunk toward the global one. For train rows the prior is computed from the other three folds only, so it is as out-of-sample as the model predictions. The two smoothing strengths are picked by OOF MAP@3 on a small grid.
+
+##### CELL 27 [code] #####
+y = train["label"].values
+folds = train["fold"].values
+PA_oof, PA_test = np.load(f"{WORK_DIR}/A_oof.npy"), np.load(f"{WORK_DIR}/A_test.npy")
+PB_oof, PB_test = np.load(f"{WORK_DIR}/B_oof.npy"), np.load(f"{WORK_DIR}/B_test.npy")
+for name, P in [("A oof", PA_oof), ("A test", PA_test), ("B oof", PB_oof), ("B test", PB_test)]:
+    assert np.isfinite(P).all() and np.allclose(P.sum(1), 1, atol=1e-3), name
+
+def prior(fit, apply, a_q, a_t):
+    glob = (np.bincount(fit["label"], minlength=K) + 1.0) / (len(fit) + K)
+    t_cnt = {t: np.bincount(g["label"], minlength=K) for t, g in fit.groupby("topic_name")}
+    q_cnt = {q: np.bincount(g["label"], minlength=K) for q, g in fit.groupby("question_id")}
+    out = np.empty((len(apply), K))
+    for i, (q, t) in enumerate(zip(apply["question_id"], apply["topic_name"])):
+        ct = t_cnt.get(t, np.zeros(K)); p_t = (ct + a_t * glob) / (ct.sum() + a_t)
+        cq = q_cnt.get(q, np.zeros(K)); out[i] = (cq + a_q * p_t) / (cq.sum() + a_q)
+    return out
+
+def oof_prior(a_q, a_t):
+    out = np.zeros((len(train), K))
+    for k in range(N_FOLDS):
+        out[folds == k] = prior(train[folds != k], train[folds == k], a_q, a_t)
+    return out
+
+grid = {(a_q, a_t): map3(y, oof_prior(a_q, a_t)) for a_q in (0.5, 1, 2, 4, 8) for a_t in (1, 3, 10, 30)}
+A_Q, A_T = max(grid, key=grid.get)
+PP_oof, PP_test = oof_prior(A_Q, A_T), prior(train, test, A_Q, A_T)
+print(f"prior smoothing: question {A_Q}, topic {A_T} -> OOF MAP@3 {grid[(A_Q, A_T)]:.4f}")
+
+##### CELL 28 [code] #####
+def none_report(S):
+    top = S.argmax(1)
+    pred_none, true_none = top == NONE_IDX, y == NONE_IDX
+    prec = (pred_none & true_none).sum() / max(1, pred_none.sum())
+    rec = (pred_none & true_none).sum() / max(1, true_none.sum())
+    return f"top-1 NONE precision {prec:.3f} recall {rec:.3f}"
+
+results = {}
+for name, S in [("prior", PP_oof), ("A: read + diagnose", PA_oof), ("B: VLM classifier", PB_oof)]:
+    results[name] = map3(y, S)
+    print(f"{name:<22} MAP@3 {results[name]:.4f}  top-1 acc {(S.argmax(1) == y).mean():.4f}  {none_report(S)}")
+
+print("\nper-fold MAP@3")
+display(pd.DataFrame({n: [map3(y[folds == k], S[folds == k]) for k in range(N_FOLDS)]
+                      for n, S in [("A", PA_oof), ("B", PB_oof), ("prior", PP_oof)]}).round(4))
+print(f"A and B agree on the top-1 code for {(PA_oof.argmax(1) == PB_oof.argmax(1)).mean():.1%} of rows; "
+      f"correlation of their true-class probabilities: {np.corrcoef(PA_oof[np.arange(len(y)), y], PB_oof[np.arange(len(y)), y])[0, 1]:.3f}")
+
+##### CELL 29 [markdown] #####
+## Ensemble 1 — naive average
+
+The two probability vectors averaged with equal weights. Nothing is fitted, so the OOF score here is an honest estimate.
+
+##### CELL 30 [code] #####
+P_avg_oof, P_avg_test = (PA_oof + PB_oof) / 2, (PA_test + PB_test) / 2
+results["average A+B"] = map3(y, P_avg_oof)
+print(f"average A+B  MAP@3 {results['average A+B']:.4f}  {none_report(P_avg_oof)}")
+
+##### CELL 31 [markdown] #####
+## Ensemble 2 — logistic-regression stacker
+
+A multinomial regression with 76 classes on 1,500 rows would barely see the rare codes. The stacker is set up as a ranking problem instead. Every (row, candidate code) pair becomes one example, labelled 1 if the code is the true root. One binary logistic regression then learns how much to trust each source, and the same weights apply to every code, frequent or rare.
+
+Features per pair:
+
+| Group | Features |
+|---|---|
+| Evidence | log-probability from A, B and the prior |
+| Rank | reciprocal rank from A, B and the prior |
+| Confidence | log-probability × the row's entropy, for A and B (a confident model's probabilities count more) |
+| Agreement | whether the candidate is the top-1 of both A and B |
+| NONE-specific | `NONE` indicator, alone and interacted with A, B and grade, so the regression can recalibrate the correct/incorrect decision separately |
+
+The stacker is evaluated with the same folds: it is fitted on three folds of OOF predictions and scored on the fourth. For test, it is refitted on all of train.
+
+##### CELL 32 [code] #####
+EPS = 1e-6
+FEATURES = ["logA", "logB", "logP", "irankA", "irankB", "irankP", "logA_x_entA", "logB_x_entB",
+            "top1_both", "is_none", "none_x_logA", "none_x_logB", "none_x_grade"]
+
+def meta_features(PA, PB, PP, grade):
+    n = len(PA)
+    LA, LB, LP = np.log(PA + EPS), np.log(PB + EPS), np.log(PP + EPS)
+    rank = lambda P: np.argsort(np.argsort(-P, 1), 1)
+    RA, RB, RP = rank(PA), rank(PB), rank(PP)
+    ent = lambda P: -(P * np.log(P + EPS)).sum(1, keepdims=True)
+    is_none = np.zeros((n, K)); is_none[:, NONE_IDX] = 1
+    g = np.repeat(((np.asarray(grade) - 8) / 4)[:, None], K, 1)
+    cols = [LA, LB, LP, 1 / (1 + RA), 1 / (1 + RB), 1 / (1 + RP), LA * ent(PA), LB * ent(PB),
+            ((RA == 0) & (RB == 0)).astype(float), is_none, is_none * LA, is_none * LB, is_none * g]
+    return np.stack([c.reshape(-1) for c in cols], 1)
+
+def fit_stacker(X, target):
+    scaler = StandardScaler().fit(X)
+    lr = LogisticRegression(C=0.5, max_iter=3000).fit(scaler.transform(X), target)
+    return scaler, lr
+
+X_oof = meta_features(PA_oof, PB_oof, PP_oof, train["grade"])
+X_test = meta_features(PA_test, PB_test, PP_test, test["grade"])
+T_oof = (np.arange(K)[None, :] == y[:, None]).astype(int).reshape(-1)
+row_fold = np.repeat(folds, K)
+
+S_lr_oof = np.zeros((len(train), K))
+for k in range(N_FOLDS):
+    scaler, lr = fit_stacker(X_oof[row_fold != k], T_oof[row_fold != k])
+    S_lr_oof[folds == k] = lr.decision_function(scaler.transform(X_oof[row_fold == k])).reshape(-1, K)
+results["LR stacker"] = map3(y, S_lr_oof)
+print(f"LR stacker   MAP@3 {results['LR stacker']:.4f}  {none_report(S_lr_oof)}  (fold-wise CV)")
+
+scaler, lr = fit_stacker(X_oof, T_oof)
+S_lr_test = lr.decision_function(scaler.transform(X_test)).reshape(-1, K)
+pd.Series(lr.coef_[0], index=FEATURES, name="coefficient (standardised)").round(3).sort_values().to_frame().T
+
+##### CELL 33 [markdown] #####
+## Ensemble 3 — COBYLA-optimised blend
+
+The blend is a weighted sum of log-probabilities (a geometric mean, so a code needs support from every source) plus a bias on `NONE`:
+
+$$s_c = w_A \log p_A(c) + w_B \log p_B(c) + (1 - w_A - w_B)\,\log p_{prior}(c) + b\,[c = \texttt{NONE}]$$
+
+MAP@3 is a step function of these parameters, so there is no gradient to follow. COBYLA only needs function values and handles the constraints (weights non-negative and summing to at most one, bias within ±3), which makes it a good fit. It is restarted from a small grid of starting points, and the best result is kept.
+
+As with the stacker, the honest score comes from fitting on three folds and evaluating on the fourth. The final weights are then fitted on all OOF rows.
+
+##### CELL 34 [code] #####
+LA_oof, LB_oof, LP_oof = np.log(PA_oof + EPS), np.log(PB_oof + EPS), np.log(PP_oof + EPS)
+LA_test, LB_test, LP_test = np.log(PA_test + EPS), np.log(PB_test + EPS), np.log(PP_test + EPS)
+
+def blend(theta, LA, LB, LP):
+    wA, wB, b = theta
+    S = wA * LA + wB * LB + (1 - wA - wB) * LP
+    S[:, NONE_IDX] += b
+    return S
+
+CONS = [{"type": "ineq", "fun": lambda t: t[0]}, {"type": "ineq", "fun": lambda t: t[1]},
+        {"type": "ineq", "fun": lambda t: 1 - t[0] - t[1]},
+        {"type": "ineq", "fun": lambda t: 3 - t[2]}, {"type": "ineq", "fun": lambda t: 3 + t[2]}]
+STARTS = [(a, b, c) for a in (0.2, 0.45, 0.7) for b in (0.2, 0.45) for c in (-0.5, 0.0, 0.5) if a + b <= 0.95]
+
+def fit_cobyla(idx):
+    best = (np.inf, None)
+    for x0 in STARTS:
+        res = minimize(lambda t: -map3(y[idx], blend(t, LA_oof[idx], LB_oof[idx], LP_oof[idx])), x0,
+                       method="COBYLA", constraints=CONS, options={"rhobeg": 0.15, "maxiter": 300})
+        if res.fun < best[0]:
+            best = (res.fun, res.x)
+    return best[1]
+
+S_cob_oof, fold_thetas = np.zeros((len(train), K)), []
+for k in range(N_FOLDS):
+    theta = fit_cobyla(np.where(folds != k)[0])
+    fold_thetas.append(theta)
+    m = folds == k
+    S_cob_oof[m] = blend(theta, LA_oof[m], LB_oof[m], LP_oof[m])
+results["COBYLA blend"] = map3(y, S_cob_oof)
+print(f"COBYLA blend MAP@3 {results['COBYLA blend']:.4f}  {none_report(S_cob_oof)}  (fold-wise CV)")
+
+THETA = fit_cobyla(np.arange(len(train)))
+S_cob_test = blend(THETA, LA_test, LB_test, LP_test)
+pd.DataFrame(np.vstack(fold_thetas + [THETA]), columns=["w_A", "w_B", "b_NONE"],
+             index=[f"fold {k}" for k in range(N_FOLDS)] + ["all OOF"]).assign(w_prior=lambda d: 1 - d.w_A - d.w_B).round(3)
+
+##### CELL 35 [markdown] #####
+## Comparison and submissions
+
+##### CELL 36 [code] #####
+res = pd.Series(results).sort_values()
+fig, ax = plt.subplots(figsize=(8, 3.2))
+ax.barh(res.index, res.values, color=["#C44E52" if n == res.idxmax() else "#4C72B0" for n in res.index])
+for i, v in enumerate(res.values):
+    ax.text(v + 0.003, i, f"{v:.4f}", va="center", fontsize=8)
+ax.set_xlim(0, min(1, res.max() + 0.08)); ax.set_xlabel("out-of-fold MAP@3"); ax.set_title("OOF MAP@3 by method")
+plt.tight_layout(); plt.show()
+
+##### CELL 37 [code] #####
+def write_submission(S, name):
+    top = np.argsort(-S, axis=1)[:, :3]
+    sub = pd.DataFrame({"trace_id": test["trace_id"], "root_code": [" ".join(LABELS[j] for j in r) for r in top]})
+    sub.to_csv(f"{OUT_DIR}/{name}", index=False)
+    return sub
+
+SUBMISSIONS = {
+    "A: read + diagnose": (PA_test, "sub_A_read_diagnose.csv"),
+    "B: VLM classifier": (PB_test, "sub_B_vlm_classifier.csv"),
+    "average A+B": (P_avg_test, "sub_avg.csv"),
+    "LR stacker": (S_lr_test, "sub_stack_lr.csv"),
+    "COBYLA blend": (S_cob_test, "sub_cobyla.csv"),
+}
+for name, (S, fname) in SUBMISSIONS.items():
+    write_submission(S, fname)
+    print(f"{fname:<26} OOF MAP@3 {results[name]:.4f}   predicted NONE at top-1: {(S.argmax(1) == NONE_IDX).mean():.1%}")
+
+best = max(SUBMISSIONS, key=lambda n: results[n])
+if not SMOKE_TEST:
+    shutil.copy(f"{OUT_DIR}/{SUBMISSIONS[best][1]}", f"{OUT_DIR}/submission.csv")
+    print(f"\nsubmission.csv <- {SUBMISSIONS[best][1]} ({best})")
+pd.read_csv(f"{OUT_DIR}/{SUBMISSIONS[best][1]}").head()
+
+##### CELL 38 [code] #####
+expected_ids = set(test.trace_id) if SMOKE_TEST else set(pd.read_csv(SAMPLE_SUB_PATH).trace_id)
+valid = set(LABELS)
+files = [f for _, f in SUBMISSIONS.values()] + ([] if SMOKE_TEST else ["submission.csv"])
+for fname in files:
+    s = pd.read_csv(f"{OUT_DIR}/{fname}")
+    assert list(s.columns) == ["trace_id", "root_code"] and set(s.trace_id) == expected_ids and len(s) == len(expected_ids)
+    assert all(len(c.split()) == 3 and set(c.split()) <= valid for c in s.root_code)
+print(f"{len(files)} submission files have the expected ids, header and three valid codes per row")
+
+run_summary["oof_map3"] = {k: round(v, 4) for k, v in results.items()}
+json.dump(run_summary, open("/kaggle/working/run_summary.json", "w"), indent=1, default=str)
+
+np.savez(f"{WORK_DIR}/oof_and_test_scores.npz", y=y, folds=folds, PA_oof=PA_oof, PB_oof=PB_oof, PP_oof=PP_oof,
+         PA_test=PA_test, PB_test=PB_test, PP_test=PP_test)
+for d in ("tmp_reader", "tmp_diag", "tmp_vlm"):
+    shutil.rmtree(f"{WORK_DIR}/{d}", ignore_errors=True)
+
+##### CELL 39 [markdown] #####
+## Where to go from here
+
+- **Reader**: the CER table shows how much reading is the bottleneck. Higher image resolution, a third epoch, or adapters on the vision merger are the first levers. Pseudo-labelled transcriptions from the 50,000 unlabelled photos can be added once the reader is reliable.
+- **Diagnoser**: a 7–8B instruction model with LoRA in place of mDeBERTa, with the taxonomy descriptions in the prompt, should help most on the rare codes.
+- **VLM classifier**: adding the question diagram (17% of test rows) as a second image, and an auxiliary "final answer correct" head trained from `final_answer_correct`.
+- **Ensembling**: every OOF and test score is saved in `work/oof_and_test_scores.npz`, so new base models can be dropped into the same three ensembles.
+- **Run time**: reading the photos is the longest stage. Once the reader is trained, its test transcriptions can be saved as a dataset and reused, which leaves the GPU time for the diagnoser and the classifier.

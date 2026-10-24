@@ -1,0 +1,28 @@
+{
+  "id": "avikdas567/multimodal-neural-empirical-bayes-math-diagnosis",
+  "id_no": 137820498,
+  "title": "Multimodal Neural & Empirical Bayes Math Diagnosis",
+  "code_file": "multimodal-neural-empirical-bayes-math-diagnosis.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": false,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "multiclass classification",
+    "gradient boosting",
+    "computer vision",
+    "mathematics",
+    "bayesian statistics",
+    "gpu"
+  ],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [
+    "misconception-detection-in-k-12-student-math-workings"
+  ],
+  "model_sources": [],
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:2757e0c7d1e0a9cb43da657b97e223c321a98f5014bdf64f44f2f6b083ad2b2f",
+  "machine_shape": "NvidiaTeslaT4"
+}
