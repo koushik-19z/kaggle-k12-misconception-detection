@@ -1,0 +1,16 @@
+{
+  "id": "koushikrudra/mis-engine-smoke-27b",
+  "title": "mis-engine-smoke-27b",
+  "code_file": "engine_smoke.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [],
+  "competition_sources": ["misconception-detection-in-k-12-student-math-workings"],
+  "kernel_sources": ["koushikrudra/mis-fetch-qwen38-27b-awq"],
+  "model_sources": []
+}
