@@ -11,6 +11,10 @@ so always wait for the previous run before pushing the next one.
 import json, os, subprocess, sys, time, pathlib
 
 assert os.environ.get("KAGGLE_API_TOKEN"), "set KAGGLE_API_TOKEN"
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 
 def sh(*args, check=True):

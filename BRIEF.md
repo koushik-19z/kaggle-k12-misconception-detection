@@ -62,6 +62,30 @@ with up to 3 space-separated codes.
 - Claude (the orchestrating agent) can read images and reason, but only for development / train-set analysis / enriching unlabelled or
   synthetic TRAINING data — never for test predictions (rule above) and its image budget is small (hundreds of images at most).
 
+## Findings so far (2026-10-24, from local analysis + research agents)
+- Local CSV analysis (`analysis/`): question prior CV MAP@3 0.522 (a_q=8, a_t=16), recall@8 0.86 / @16 0.92; oracle "perfect answer check + prior" = 0.638
+  (0.954 on answer-correct rows, 0.472 on wrong rows) => ~0.2 MAP@3 must come from diagnosing wrong-answer rows. LOO same-question memory on wrong
+  rows: top1 0.31 / top3 0.46. Candidate list = prior top-16 + same-question codes + NONE holds the true code for 0.919 of rows (0.88 of wrong rows).
+- Every non-NONE row has exactly one root finding (category == root_code); NONE = 449 clean + 57 minor-only rows. Transcriptions: "L# | ..." format,
+  53% carry [bracket notes], 21% mention crossed-out work. All images have EXIF orientation 1 but some are physically rotated 90° (rotation is baked in).
+  Sizes mostly 768x1024 / 1024x768 (max side 1024), ~2.5% up to 3072 px. 25 test topics (872 rows) have no unlabelled rows.
+- Kaggle image (Oct 2026): Python 3.13, torch 2.13.0+cu130, transformers 5.16.1, driver CUDA 13.0; `pip install vllm==0.31.0` works (~5 min).
+  Competition path inside notebooks: /kaggle/input/competitions/misconception-detection-in-k-12-student-math-workings/competition_data/.
+  Script kernels (kernel_type "script") MUST guard top-level code with `if __name__ == "__main__":` because vLLM spawns workers that re-import the script.
+- Engines on T4 x2 (sm75, fp16): vLLM 0.31 runs Qwen3.5-family VLMs (TP=2, dtype half, mamba_ssm_cache_dtype float32; baseline proves 9B). Marlin W4A16
+  kernels support Turing since vLLM 0.13 => AWQ/GPTQ int4 27B checkpoints that quantize attention/GDN projections fit (~9 GB/card); the OFFICIAL
+  Qwen3.5-27B-GPTQ-Int4 does NOT fit (30 GB, attention left in bf16). Gemma 4 (any size) cannot start in stock vLLM on T4 (head_dim 512 shared-memory
+  limit, PR #39018 unmerged); llama.cpp static sm75 binaries exist instead. fp16 GDN overflow risks exist (issues #54308/#62116): monitor for NaN/
+  repeated-token outputs; TP=2 CUDA-graph assertion => set max_cudagraph_capture_size <= max_num_seqs or enforce_eager.
+- Qwen3.8-27B (Aug 2026, Apache-2.0, model_type qwen3_5, same engine path) beats Qwen3.6-27B on OmniDocBench 91.1 vs 89.4 and MathVision 90.0 vs 85.1;
+  avyukth/Qwen3.8-27B-AWQ-INT4 (18 GB, W4A16 g128, vision tower bf16) is the ready checkpoint; not on Kaggle Models => mirror via a notebook output.
+- Fine-tuning on T4: Qwen3.5 is NOT a good training target (GDN layers NaN in fp16, unsloth forces fp32, slow Triton compiles); Qwen3-VL-8B QLoRA via
+  Unsloth is proven on one T4 (~8.2 GB peak, ~0.9 s/sample on short samples); Gemma 4 E4B QLoRA also works on T4; Gemma 4 12B vision embedder overflows
+  fp16 on sm75 in vLLM.
+- Prior-competition lessons (Eedi 2024, MAP 2025): retrieve/candidate -> rerank with letter log-probs or suffix classification, soft labels across
+  teacher models, synthetic data for rare labels, multi-seed ensembles for noisy labels; reranking matters more than retrieval; candidate recall bounds it.
+- Host blog (Sep 2026) states LB leaders (0.815-0.823 on Oct 17) use open-weight models on Kaggle free GPUs.
+
 ## Public notebooks (text dumps at E:\Claude code\misconception\public_kernels\<slug>\<slug>.txt)
 - honghanhhh/k-12-first-baseline-lb-0-597 (LB 0.597, 24 votes): hierarchical smoothed prior question->topic->global (CV ~?), Qwen3.5-9B
   zero-shot OCR via vLLM on T4x2 (fp16, mamba_ssm_cache_dtype fp32, max_pixels 768^2, ~1k prompt tokens/img), TF-IDF word+char LR on

@@ -1,0 +1,16 @@
+{
+  "id": "koushikrudra/mis-smoke2-reasoning",
+  "title": "mis-smoke2-reasoning",
+  "code_file": "smoke2.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [],
+  "competition_sources": ["misconception-detection-in-k-12-student-math-workings"],
+  "kernel_sources": ["koushikrudra/mis-smoke-qwen35-9b"],
+  "model_sources": ["shelterw/qwen3.5/Transformers/qwen3.5-9b/1"]
+}
