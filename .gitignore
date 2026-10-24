@@ -8,10 +8,15 @@ data/
 *.png
 # caches / outputs
 outputs/
-*.npy
+models/
+adapters/
 *.pkl
 __pycache__/
 *.pyc
+*.npy
+# Spark results travel through the private repo (text-only derived files)
+!results/**
+!results/**/*.npy
 # secrets
 *.token
 .env

@@ -1,4 +1,13 @@
-# Plan (v1, 2026-10-24) — Misconception Detection in K-12 Student Math Workings
+# Plan (v2, 2026-10-24 evening) — Misconception Detection in K-12 Student Math Workings
+
+**Route change (user decision):** no Kaggle notebooks at all; all training/inference runs on the user's DGX Spark (bf16, offline-reproducible),
+results come back through the private repo (`results/`), stacking and the two submissions happen from this PC via the Kaggle API.
+Package: `spark/` (see `spark/README.md`). Smoke 2 killed zero-shot reasoning as a lever (Qwen3.5-9B thinking never finished within
+1,400 tokens; extraction ~0.81), so every member is fine-tuned: bf16 LoRA reader with FINAL/MATCH + image-aware head, noise-matched
+text classifier, prior + NONE gate, nested-OOF stack.
+
+---
+# Plan (v1, 2026-10-24) — kept for the record
 
 Goal: top-10 public LB (bar 0.8125 on 2026-10-24, probably ~0.82 at the deadline) with at most two submissions, fully offline-reproducible
 (no API at test time), one Kaggle notebook at a time, 30 GPU-h/week on T4 x2.
