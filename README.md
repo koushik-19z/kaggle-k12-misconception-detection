@@ -45,7 +45,14 @@ Everything above 0.64 has to come from reading the handwriting and diagnosing wr
 | `submissions/sub01_prior.csv` | smoothed question->topic prior (`src/submission_prior.py`) | 0.522 | 0.53249 |
 | `submissions/sub02_public_stack.csv` | CPU stack: public-baseline probs + prior + (question, OCR-answer) memory + TF-IDF on the public OCR + symbolic answer gate (`analysis/public_stack.py` -> `src/stack.py`) | 0.595 | 0.60800 |
 
-The week-by-week GPU plan to get from here towards 0.80 is in `docs/NEXT_WEEK.md`.
+| `submissions/sub03_public_stack_v5.csv` | sub02 + the public 9B rerank letter-probs as a member + numeric-keyed (question, answer) memory bagged over folds + fold-averaged blend weights | 0.604 (0.588 test-question-weighted) | 0.62266 |
+
+Checked and found NOT to help on nested OOF (kept in the repo as rejected ideas): multilingual-e5 embedding LR/kNN members (`analysis/embed_member.py`),
+extra gate features (key anywhere in the OCR, lengths), pairwise-ranking stacker (`src/stack_pairwise.py`), within-question score pooling of
+test rows with identical OCR answers (`--pool`). An independent leakage review of the stacking code found no label leak; the known optimism
+(public baseline's blend weights tuned on all OOF rows) is bounded at about 0.01.
+
+CPU-only ceiling with the public zero-shot OCR is therefore ~0.62 public. The week-by-week GPU plan to get towards 0.80 is in `docs/NEXT_WEEK.md`.
 
 ## Layout
 ```

@@ -117,12 +117,43 @@ def main():
     else:
         g_te = np.zeros(len(te))
     rng = np.random.RandomState(0)
+    # ---- optional group pooling: rows of the same question whose (normalised) final answers agree share scores (no labels used)
+    pool_lam = 0.0
+    if "--pool" in sys.argv and reader_tr is not None:
+        from answers import norm_answer
+        def groups(df, reader):
+            rd = reader.set_index("trace_id").reindex(df.trace_id); keys = []
+            for q, f in zip(df.question_id, rd["final"].fillna("")):
+                n = norm_answer(f); keys.append((q, n) if n and n not in ("?", "none") else None)
+            gid = {}; out = np.full(len(df), -1)
+            for i, k in enumerate(keys):
+                if k is not None: out[i] = gid.setdefault(k, len(gid))
+            return out
+        grp_tr, grp_te = groups(tr, reader_tr), groups(te, reader_te)
+        print(f"pooling groups: train rows in a group of >=2: {np.mean([g >= 0 and (grp_tr == g).sum() >= 2 for g in grp_tr]):.3f} | test: {np.mean([g >= 0 and (grp_te == g).sum() >= 2 for g in grp_te]):.3f}")
+
+        def pool(s, grp, lam):
+            if lam <= 0: return s
+            out = s.copy()
+            for g in np.unique(grp[grp >= 0]):
+                idx = np.where(grp == g)[0]
+                if len(idx) >= 2: out[idx] = (1 - lam) * s[idx] + lam * s[idx].mean(0, keepdims=True)
+            return out
     # ---- nested evaluation
     nested = np.zeros(len(tr)); per_fold = []
     for k in range(5):
         m = fold != k
         (w, b0, beta), fit_sc = fit_blend([L[m] for L in L_tr], g_tr[m], y_idx[m], none_i, rng)
         s = score_matrix([L[~m] for L in L_tr], w, b0, beta, g_tr[~m], none_i)
+        if "--pool" in sys.argv and reader_tr is not None:
+            # choose lambda on the fitting folds (pooling their OOF scores), apply to the held-out fold
+            s_fit = score_matrix([L[m] for L in L_tr], w, b0, beta, g_tr[m], none_i)
+            cands = [0.0, 0.25, 0.5, 0.75, 1.0]
+            lam = max(cands, key=lambda l: map3_from_scores(pool(s_fit, grp_tr[m], l), y_idx[m]))
+            gi = np.array([g >= 0 and (grp_tr[~m] == g).sum() >= 2 for g in grp_tr[~m]])
+            if gi.any():
+                print(f"  fold {k}: grouped held-out rows {gi.sum()} | MAP@3 unpooled {map3_from_scores(s[gi], y_idx[~m][gi]):.4f} -> pooled(lam={lam}) {map3_from_scores(pool(s, grp_tr[~m], lam)[gi], y_idx[~m][gi]):.4f}")
+            s = pool(s, grp_tr[~m], lam); pool_lam += lam / 5
         top = np.argsort(-s, axis=1)[:, :3]; hit = top == y_idx[~m][:, None]
         nested[~m] = np.where(hit.any(1), 1.0 / (hit.argmax(1) + 1), 0.0)
         per_fold.append(dict(fold=k, fit=round(fit_sc, 4), held=round(float(nested[~m].mean()), 4), w=dict(zip(names, np.round(w, 3))), b0=round(float(b0), 3), beta=round(float(beta), 3)))
@@ -139,6 +170,8 @@ def main():
         fit_sc = map3_from_scores(score_matrix(L_tr, w, b0, beta, g_tr, none_i), y_idx)
     print(f"full-fit OOF MAP@3 {fit_sc:.4f} | w {dict(zip(names, np.round(w, 3)))} b0 {b0:.3f} beta {beta:.3f}")
     s_te = score_matrix(L_te, w, b0, beta, g_te, none_i)
+    if "--pool" in sys.argv and reader_tr is not None:
+        s_te = pool(s_te, grp_te, pool_lam); print(f"group pooling applied to test with lambda {pool_lam:.2f}")
     # diagnostics: gate firing rate and top-1 NONE share, OOF vs test (host: splits stratified on root code -> shares should match)
     s_oof = score_matrix(L_tr, w, b0, beta, g_tr, none_i); oof_none = float((np.argmax(s_oof, 1) == none_i).mean())
     print(f"gate>0 share: OOF {float((g_tr > 0).mean()):.3f} vs test {float((g_te > 0).mean()):.3f} | top-1 NONE share: OOF {oof_none:.3f} vs test {float((np.argmax(s_te, 1) == none_i).mean()):.3f}")
