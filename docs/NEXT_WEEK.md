@@ -7,7 +7,7 @@ kernel outputs, internet off at inference).
 | submission | content | OOF (nested) | public LB |
 |---|---|---|---|
 | sub01 | smoothed question->topic prior | 0.522 | 0.53249 |
-| sub02 | public-baseline probs + prior + (question, OCR-answer) memory + TF-IDF on public OCR + symbolic answer gate | 0.595 | see submissions list |
+| sub02 | public-baseline probs + prior + (question, OCR-answer) memory + TF-IDF on public OCR + symbolic answer gate | 0.595 | 0.60800 |
 | public baseline (honghanhhh) | zero-shot Qwen3.5-9B OCR + TF-IDF LR + prior + 9B rerank | 0.558 | 0.597 |
 | top 10 bar | | | 0.8125 (likely ~0.82 at the deadline) |
 

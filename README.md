@@ -43,7 +43,7 @@ Everything above 0.64 has to come from reading the handwriting and diagnosing wr
 | file | content | nested OOF | public LB |
 |---|---|---|---|
 | `submissions/sub01_prior.csv` | smoothed question->topic prior (`src/submission_prior.py`) | 0.522 | 0.53249 |
-| `submissions/sub02_public_stack.csv` | CPU stack: public-baseline probs + prior + (question, OCR-answer) memory + TF-IDF on the public OCR + symbolic answer gate (`analysis/public_stack.py` -> `src/stack.py`) | 0.595 | see Kaggle |
+| `submissions/sub02_public_stack.csv` | CPU stack: public-baseline probs + prior + (question, OCR-answer) memory + TF-IDF on the public OCR + symbolic answer gate (`analysis/public_stack.py` -> `src/stack.py`) | 0.595 | 0.60800 |
 
 The week-by-week GPU plan to get from here towards 0.80 is in `docs/NEXT_WEEK.md`.
 
