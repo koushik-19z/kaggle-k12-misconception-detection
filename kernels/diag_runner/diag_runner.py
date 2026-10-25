@@ -591,9 +591,13 @@ random.seed(CONFIG["seed"]); np.random.seed(CONFIG["seed"])
 
 
 def load_reader(split):
+    if split == "train":
+        parts = sorted(glob.glob("/kaggle/input/**/reader_oof_rf*.csv", recursive=True)) + glob.glob("/kaggle/input/**/reader_oof_all.csv", recursive=True)
+        if parts:
+            d = pd.concat([pd.read_csv(p) for p in parts]).drop_duplicates("trace_id"); print("reader OOF files:", len(parts), "rows", len(d), flush=True); return d
     for p in glob.glob(f"/kaggle/input/**/reader_{split}.csv", recursive=True):
         d = pd.read_csv(p); print("reader file:", p, len(d), flush=True); return d
-    raise FileNotFoundError(f"reader_{split}.csv not attached")
+    raise FileNotFoundError(f"reader transcripts for {split} not attached")
 
 
 def main():

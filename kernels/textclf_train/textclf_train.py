@@ -502,8 +502,10 @@ def worker(job):
     train["fold"] = fold
     reader_oof = reader_test = None
     if CONFIG["use_machine"]:
-        p = glob.glob("/kaggle/input/**/reader_oof_all.csv", recursive=True); reader_oof = pd.read_csv(p[0]) if p else None
+        parts = sorted(glob.glob("/kaggle/input/**/reader_oof_rf*.csv", recursive=True)) + glob.glob("/kaggle/input/**/reader_oof_all.csv", recursive=True)
+        reader_oof = pd.concat([pd.read_csv(p) for p in parts]).drop_duplicates("trace_id") if parts else None
         p = glob.glob("/kaggle/input/**/reader_test.csv", recursive=True); reader_test = pd.read_csv(p[0]) if p else None
+        print("machine transcripts: oof", 0 if reader_oof is None else len(reader_oof), "| test", 0 if reader_test is None else len(reader_test), flush=True)
     rows, trows = make_rows(train, test, reader_oof, reader_test, classes)
     print(f"[{job}] model {MODEL} | train rows {len(rows)} (machine {sum(r['machine'] for r in rows)}) | test rows {len(trows)}", flush=True)
     tok = AutoTokenizer.from_pretrained(MODEL); tok.padding_side = "left"
