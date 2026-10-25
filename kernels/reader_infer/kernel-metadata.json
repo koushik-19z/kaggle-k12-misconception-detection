@@ -9,8 +9,8 @@
   "enable_tpu": false,
   "enable_internet": true,
   "machine_shape": "NvidiaTeslaT4",
-  "dataset_sources": [],
+  "dataset_sources": ["koushikrudra/mis-caches"],
   "competition_sources": ["misconception-detection-in-k-12-student-math-workings"],
-  "kernel_sources": ["koushikrudra/mis-reader-train"],
+  "kernel_sources": ["koushikrudra/mis-reader-train", "koushikrudra/mis-fetch-vllm-wheels"],
   "model_sources": ["dangkhoa2016/qwen-qwen3-vl-8b-instruct/Transformers/default/1"]
 }

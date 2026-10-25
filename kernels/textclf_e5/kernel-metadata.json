@@ -1,0 +1,16 @@
+{
+  "id": "koushikrudra/mis-textclf-e5",
+  "title": "mis-textclf-e5",
+  "code_file": "textclf_e5.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": ["koushikrudra/mis-caches"],
+  "competition_sources": ["misconception-detection-in-k-12-student-math-workings"],
+  "kernel_sources": ["honghanhhh/k-12-first-baseline-lb-0-597"],
+  "model_sources": []
+}

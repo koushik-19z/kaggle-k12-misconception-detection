@@ -445,12 +445,13 @@ import os, re, sys, json, math, time, glob, random, subprocess, signal
 import numpy as np, pandas as pd
 
 CONFIG = dict(
-    task="infer",            # "train" | "infer"
+    task="infer",                 # "train" | "infer"
     jobs=["star", "rf0"],         # train: up to 2 jobs concurrently (one per GPU): rf0/rf1/rf2/star
     epochs=2, lr=1e-4, r=16, alpha=32, ga=8, max_pixels=768 * 768, max_new=400,
     infer_split="test",           # infer: "test" | "train"
     adapter_hint="adapter_star",  # infer: folder name of the adapter under /kaggle/input/**
     stall_minutes=25, seed=42,
+    time_budget_min=10.0, infer_chunk=48, infer_seqs=32, infer_eager=False,   # infer: stop starting chunks past this elapsed time
 )
 WORK = "/kaggle/working"
 MIN_PIXELS = 256 * 32 * 32
@@ -724,16 +725,63 @@ def main():
                     oof_report(j, pd.read_csv(f"{WORK}/reader_oof_{j}.csv"), train)
         # sanity for star: nothing to transcribe here (test inference runs in the "infer" task)
     else:
-        ensure_vllm()
-        split = CONFIG["infer_split"]; df = pd.read_csv(f"{DATA}/{split}.csv")
-        adapters = [p for p in glob.glob("/kaggle/input/**/adapter_config.json", recursive=True) if CONFIG["adapter_hint"] in p]
-        assert adapters, "adapter not found"
-        vllm_transcribe(MODEL, {"star": df}, {"star": os.path.dirname(adapters[0])}, split, f"{DATA}/images/{split}", f"{WORK}/reader_{split}")
-        os.replace(f"{WORK}/reader_{split}_star.csv", f"{WORK}/reader_{split}.csv")
-        if split == "train":
-            oof_report("star", pd.read_csv(f"{WORK}/reader_{split}.csv"), train)
-        print("wrote", f"{WORK}/reader_{split}.csv", flush=True)
+        infer_timeboxed(MODEL, DATA, train)
+
+
+def infer_timeboxed(MODEL, DATA, train):
+    """Time-boxed, resumable test transcription: restores reader_<split>.csv from any attached input (the private cache dataset),
+    transcribes as many remaining rows as fit in CONFIG['time_budget_min'] from script start, flushes after every chunk."""
+    T0 = globals().get("SCRIPT_T0", time.time())
+    ensure_vllm()
+    from vllm import LLM, SamplingParams
+    from vllm.lora.request import LoRARequest
+    from transformers import AutoProcessor
+    split = CONFIG["infer_split"]; df = pd.read_csv(f"{DATA}/{split}.csv")
+    cache = ChunkCache(f"{WORK}/reader_{split}.csv")
+    todo = df[~df.trace_id.isin(set(cache.rows))].sort_values("question_id").reset_index(drop=True)
+    print(f"[infer] cached {len(cache.rows)} | todo {len(todo)} | elapsed {(time.time() - T0) / 60:.1f} min", flush=True)
+    if not len(todo):
+        cache.flush(); print("nothing to do"); return
+    adapters = [p for p in glob.glob("/kaggle/input/**/adapter_config.json", recursive=True) if CONFIG["adapter_hint"] in p]
+    assert adapters, "adapter not found"
+    adapter = os.path.dirname(adapters[0])
+    kw = dict(model=MODEL, dtype="half", tensor_parallel_size=2, seed=CONFIG["seed"], max_model_len=2560, max_num_seqs=CONFIG.get("infer_seqs", 32),
+              gpu_memory_utilization=0.90, enforce_eager=CONFIG.get("infer_eager", False), limit_mm_per_prompt={"image": 1, "video": 0},
+              mm_processor_kwargs={"min_pixels": MIN_PIXELS, "max_pixels": CONFIG["max_pixels"]}, disable_custom_all_reduce=True, max_logprobs=8,
+              enable_lora=True, max_lora_rank=CONFIG["r"], max_loras=1)
+    if not kw["enforce_eager"]:
+        kw["max_cudagraph_capture_size"] = kw["max_num_seqs"]
+    t = time.time(); llm = LLM(**kw); print(f"[infer] engine up in {time.time() - t:.0f}s | elapsed {(time.time() - T0) / 60:.1f} min", flush=True)
+    proc = AutoProcessor.from_pretrained(MODEL); tok = proc.tokenizer
+    yes_ids = {t for t in (tok.convert_tokens_to_ids("YES"), tok.convert_tokens_to_ids("ĠYES")) if isinstance(t, int)}
+    no_ids = {t for t in (tok.convert_tokens_to_ids("NO"), tok.convert_tokens_to_ids("ĠNO")) if isinstance(t, int)}
+    sp = SamplingParams(temperature=0.0, max_tokens=CONFIG["max_new"], repetition_penalty=1.05, logprobs=8, seed=CONFIG["seed"])
+    lr = LoRARequest("star", 1, adapter); chunk = CONFIG.get("infer_chunk", 48); budget = CONFIG.get("time_budget_min", 10.0) * 60
+    done_now, t_chunks = 0, []
+    for c in range(0, len(todo), chunk):
+        el = time.time() - T0; est = (np.mean(t_chunks) if t_chunks else 60.0)
+        if el + est > budget:
+            print(f"[infer] stopping: elapsed {el / 60:.1f} min + est chunk {est / 60:.1f} min > budget {budget / 60:.1f} min", flush=True); break
+        rows = todo.iloc[c:c + chunk]; t1 = time.time()
+        reqs = [{"prompt": proc.apply_chat_template(user_msg(r), tokenize=False, add_generation_prompt=True),
+                 "multi_modal_data": {"image": load_image(f"{DATA}/images/{split}/{r.image_file}", CONFIG["max_pixels"])}} for r in rows.itertuples()]
+        outs = llm.generate(reqs, sp, lora_request=lr, use_tqdm=False)
+        for r, o in zip(rows.itertuples(), outs):
+            d = o.outputs[0].text; fin, flag = parse_reader(d); p = float("nan")
+            ids = list(o.outputs[0].token_ids); lps = o.outputs[0].logprobs or []
+            for ti in range(len(ids)):
+                if ids[ti] in yes_ids or ids[ti] in no_ids:
+                    if "MATCH" in tok.decode(ids[max(0, ti - 4):ti]) and lps and ti < len(lps) and lps[ti]:
+                        lp = lps[ti]; ly = [lp[t].logprob for t in yes_ids if t in lp]; ln = [lp[t].logprob for t in no_ids if t in lp]
+                        y_ = np.logaddexp.reduce(ly) if ly else -30.0; n_ = np.logaddexp.reduce(ln) if ln else -30.0
+                        p = float(1 / (1 + np.exp(n_ - y_))); break
+            cache.put(dict(trace_id=r.trace_id, text=d, final=fin, match_flag=flag, p_match=p, n_lines=len(re.findall(r"L\d+\s*\|", d)),
+                           cut=int(o.outputs[0].finish_reason == "length"), cache_key="star"))
+        cache.flush(); t_chunks.append(time.time() - t1); done_now += len(rows)
+        print(f"[infer] +{done_now} rows ({len(cache.rows)}/{len(df)} total) | {t_chunks[-1] / len(rows):.2f} s/img | elapsed {(time.time() - T0) / 60:.1f} min", flush=True)
+    print(f"[infer] done this run: {done_now} rows | total cached {len(cache.rows)}/{len(df)} | {(time.time() - T0) / 60:.1f} min", flush=True)
 
 
 if __name__ == "__main__":
+    SCRIPT_T0 = time.time()
     main()
