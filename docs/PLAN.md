@@ -39,6 +39,18 @@ better mechanism than a yes/no prompt (explicit final-answer extraction + symbol
 4. **Stack**: COBYLA log-space blend (or pairwise-LR stacker) maximising MAP@3, NONE bias/gate strength, nested 5-fold; pre-registered gates
    before each submission; public LB read once; Sub 2 chosen by nested OOF, never by LB search.
 
+## Smoke tests 2 and 3 (2026-10-24/25)
+| measurement | value |
+|---|---|
+| Qwen3.5-9B thinking mode, 1,400-token cap | 100% of rows truncated before answering; 5-10 s/row -> unusable without budget forcing |
+| Qwen3.5-9B zero-shot FINAL extraction (image) + symbolic match | accuracy 0.807 vs final_answer_correct (13% empty) |
+| Qwen3-VL-8B nf4 zero-shot reader (HF generate, bs 4) | 11.2 s/img; CER mean 0.354 / median 0.266; MATCH flag acc 0.880; symbolic acc 0.860 |
+| Qwen3-VL-8B QLoRA training (768^2, ~900 tokens) | 5.2 s/sample, 9.6 GB peak, loss 0.74 -> 0.31 in 10 steps, no NaN; run later hung (vision tower had been quantized) |
+| TF-IDF + LR on gold transcripts (CPU) | OOF MAP@3 0.559 (0.839 on answer-correct rows, 0.411 on wrong rows) |
+
+Consequences: reader fine-tuning is the main lever and is feasible (~3 h per 1,000-row fold); held-out/test transcription must go through
+vLLM (+LoRA) rather than HF generate; the zero-shot 9B is not a useful diagnoser; the 27B is tested with budget-forced thinking only.
+
 ## Decisive experiments before committing GPU hours (verifiers refuted A1/A2/A4/A5 as unmeasured)
 - E1 `smoke2`: 9B diagnosis WITH thinking vs without, gold transcripts, candidate list vs full taxonomy; VLM final-answer extraction + symbolic match
   accuracy vs final_answer_correct; decode tok/s. Decides whether reasoning-mode diagnosis is a real lever and what it costs.
