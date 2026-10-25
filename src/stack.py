@@ -130,10 +130,25 @@ def main():
     report = dict(members=names, nested_map3=float(nested.mean()), nested_testlike=float((nested * w_tl).sum() / w_tl.sum()),
                   nested_correct_rows=float(nested[fac].mean()), nested_wrong_rows=float(nested[~fac].mean()), per_fold=per_fold)
     print(json.dumps(report, indent=1))
-    # ---- full fit -> test
-    (w, b0, beta), fit_sc = fit_blend(L_tr, g_tr, y_idx, none_i, rng)
+    # ---- full fit -> test (default: average of the five fold-fitted parameter vectors = lower-variance than one COBYLA draw)
+    if "--single-fit" in sys.argv:
+        (w, b0, beta), fit_sc = fit_blend(L_tr, g_tr, y_idx, none_i, rng)
+    else:
+        W = np.array([[pf["w"][n] for n in names] for pf in per_fold]); w = W.mean(0); w = w / w.sum()
+        b0 = float(np.mean([pf["b0"] for pf in per_fold])); beta = float(np.mean([pf["beta"] for pf in per_fold]))
+        fit_sc = map3_from_scores(score_matrix(L_tr, w, b0, beta, g_tr, none_i), y_idx)
     print(f"full-fit OOF MAP@3 {fit_sc:.4f} | w {dict(zip(names, np.round(w, 3)))} b0 {b0:.3f} beta {beta:.3f}")
     s_te = score_matrix(L_te, w, b0, beta, g_te, none_i)
+    # diagnostics: gate firing rate and top-1 NONE share, OOF vs test (host: splits stratified on root code -> shares should match)
+    s_oof = score_matrix(L_tr, w, b0, beta, g_tr, none_i); oof_none = float((np.argmax(s_oof, 1) == none_i).mean())
+    print(f"gate>0 share: OOF {float((g_tr > 0).mean()):.3f} vs test {float((g_te > 0).mean()):.3f} | top-1 NONE share: OOF {oof_none:.3f} vs test {float((np.argmax(s_te, 1) == none_i).mean()):.3f}")
+    if "--match-none-share" in sys.argv:
+        # shift the NONE score on test so its top-1 NONE share equals the OOF share (distribution matching, no label use)
+        lo, hi = -5.0, 5.0
+        for _ in range(40):
+            mid = (lo + hi) / 2; share = float((np.argmax(s_te + np.eye(len(classes))[none_i] * mid, 1) == none_i).mean())
+            lo, hi = (mid, hi) if share < oof_none else (lo, mid)
+        s_te = s_te + np.eye(len(classes))[none_i] * mid; print(f"NONE share matched to OOF with shift {mid:+.3f}")
     top = np.argsort(-s_te, axis=1)[:, :3]
     sub = pd.DataFrame({"trace_id": te.trace_id, "root_code": [" ".join(classes[j] for j in row) for row in top]})
     assert len(sub) == len(te) and sub.trace_id.is_unique and sub.root_code.str.split().map(len).eq(3).all()

@@ -110,7 +110,7 @@ kd_tr = [clean(x) for x in tr.ocr]; kd_te = [clean(x) for x in te.ocr]
 K_tr = np.zeros((len(tr), len(classes)), np.float32)
 for trn, va in folds:
     K_tr[va] = knn_member(tr.iloc[trn], [kd_tr[i] for i in trn], tr.iloc[va], [kd_tr[i] for i in va])
-K_te = knn_member(tr, kd_tr, te, kd_te)
+K_te = sum(knn_member(tr.iloc[trn], [kd_tr[i] for i in trn], te, kd_te) for trn, _ in folds) / len(folds)  # bagged like OOF
 cov = (K_tr.sum(1) > 0)
 print("same-question kNN (OCR text): OOF MAP@3 %.4f (coverage %.3f; on covered rows %.4f)" % (
     map3(y, top3_from_proba(K_tr + 1e-6 * oof_q, classes)), cov.mean(), map3(y[cov], [t for t, c in zip(top3_from_proba(K_tr + 1e-6 * oof_q, classes), cov) if c])))
@@ -119,7 +119,13 @@ np.save(mdir / "knn_ocr_train.npy", K_tr + 1e-6 * oof_q); np.save(mdir / "knn_oc
 
 # ---- (question, student answer) memory
 def ans_key(f):
-    n = norm_answer(f); return n if n and n != "?" else None
+    """Normalised answer; numeric answers keyed by value so 1/2 == 0.5 == 0,50."""
+    from answers import _num
+    n = norm_answer(f)
+    if not n or n in ("?", "none"):
+        return None
+    v = _num(n)
+    return f"num:{v:.6g}" if v is not None else n
 
 
 A_tr = np.zeros((len(tr), len(classes)), np.float32)
@@ -132,14 +138,16 @@ for trn, va in folds:
         r = tr.iloc[i]; hits = mem.get((r.question_id, r.akey)) if r.akey else None
         if hits:
             for h in hits: A_tr[i, h] += 1.0 / len(hits)
-mem = {}
-for r in tr.itertuples():
-    if r.akey: mem.setdefault((r.question_id, r.akey), []).append(c2i[r.root_code])
+# test: bag over the five fold-memories (4/5 of train each) so the test signal has the same coverage/strength as the OOF signal
 A_te = np.zeros((len(te), len(classes)), np.float32)
-for i, r in enumerate(te.itertuples()):
-    hits = mem.get((r.question_id, r.akey)) if r.akey else None
-    if hits:
-        for h in hits: A_te[i, h] += 1.0 / len(hits)
+for trn, _ in folds:
+    mem = {}
+    for r in tr.iloc[trn].itertuples():
+        if r.akey: mem.setdefault((r.question_id, r.akey), []).append(c2i[r.root_code])
+    for i, r in enumerate(te.itertuples()):
+        hits = mem.get((r.question_id, r.akey)) if r.akey else None
+        if hits:
+            for h in hits: A_te[i, h] += 1.0 / len(hits) / len(folds)
 cov = A_tr.sum(1) > 0
 print("(question, OCR answer) memory: OOF coverage %.3f | top-1 acc on covered rows %.3f | test coverage %.3f" % (
     cov.mean(), (A_tr[cov].argmax(1) == y_idx[cov]).mean() if cov.any() else float("nan"), (A_te.sum(1) > 0).mean()))
