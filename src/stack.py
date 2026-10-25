@@ -31,9 +31,6 @@ def load_members(mdir: pathlib.Path, classes):
 
 
 def to_logp(P):
-    P = np.asarray(P, dtype=np.float64)
-    if (P < 0).any() or np.abs(P.sum(1) - 1).max() > 0.05:      # logits -> softmax
-        P = np.exp(P - P.max(1, keepdims=True))
     P = np.clip(P, 0, None); P = P / np.maximum(P.sum(1, keepdims=True), 1e-9)
     return np.log(P + EPS)
 

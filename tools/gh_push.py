@@ -10,9 +10,8 @@ import base64, fnmatch, json, os, sys, pathlib, time, urllib.request, urllib.err
 TOKEN = os.environ.get("GITHUB_TOKEN")
 assert TOKEN, "set GITHUB_TOKEN"
 API = "https://api.github.com"
-IGNORE_DIRS = {"data", "images", "__pycache__", ".git", "outputs", ".ipynb_checkpoints", "models", "adapters", "logs", ".cache"}
-IGNORE_GLOBS = ["*.tar", "*.zip", "*.jpg", "*.jpeg", "*.png", "*.pkl", "*.pyc", "*.token", ".env", "kaggle.json", "*.log", "*.safetensors", "*.bin", "*.pt"]
-MAX_BYTES = 40 * 1024 * 1024
+IGNORE_DIRS = {"data", "images", "__pycache__", ".git", "outputs", ".ipynb_checkpoints", "models", ".cache"}
+IGNORE_GLOBS = ["*.tar", "*.zip", "*.jpg", "*.jpeg", "*.png", "*.npy", "*.pkl", "*.pyc", "*.token", ".env", "kaggle.json", "*.log"]
 TEXT_EXT = {".py", ".md", ".json", ".txt", ".csv", ".ipynb", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".sh", ".ps1", ".gitignore", ".js"}
 
 
@@ -31,9 +30,6 @@ def req(method, url, data=None, retries=5):
                 return json.loads(txt or "{}"), e.code
             print("HTTP", e.code, txt[:300], "retrying", flush=True)
             time.sleep(2 * (attempt + 1))
-        except Exception as e:  # connection resets etc.
-            print("network error", repr(e)[:200], "retrying", flush=True)
-            time.sleep(3 * (attempt + 1))
     raise RuntimeError(f"failed {method} {url}")
 
 
@@ -45,9 +41,6 @@ def iter_files(root: pathlib.Path):
         if any(part in IGNORE_DIRS for part in rel.parts[:-1]):
             continue
         if any(fnmatch.fnmatch(p.name, g) for g in IGNORE_GLOBS):
-            continue
-        if p.stat().st_size > MAX_BYTES:
-            print("skipping large file", rel.as_posix(), p.stat().st_size // 1_000_000, "MB", flush=True)
             continue
         yield p, rel.as_posix()
 

@@ -233,21 +233,43 @@ def main():
         if r.root_code in order: score += 1 / (order.index(r.root_code) + 1)
     summary["letter_test"] = dict(prefill_tok_s=ptoks / dt, prompt_tok_mean=ptoks / 100, non_letter_first=bad / 100, map3_nothink=score / 100)
     print(f"[LETTER 27B] prefill {ptoks / dt:.0f} tok/s | prompt tok mean {ptoks / 100:.0f} | non-letter/garbage {bad / 100:.2f} | MAP@3 (no-think letters, 100 rows) {score / 100:.4f}", flush=True)
-    # ---------------- (2) reasoning diagnosis on all 150 rows (same as smoke2 D1)
-    sp2 = SamplingParams(temperature=0.6, top_p=0.95, top_k=20, max_tokens=THINK_TOK, seed=SEED)
-    reqs = [build_diag(proc, r, train[train.trace_id != r.trace_id], True)[0] for r in S.itertuples()]
-    t1 = time.time(); outs = llm.generate(reqs, sp2, use_tqdm=False); dt = time.time() - t1
-    recs, score, hit1, ntok = [], 0.0, 0, 0
-    for r, o in zip(S.itertuples(), outs):
-        th, ans = split_think(o.outputs[0].text); codes = parse_codes(ans if ans else o.outputs[0].text)
-        if r.root_code in codes: score += 1 / (codes.index(r.root_code) + 1)
-        hit1 += bool(codes) and codes[0] == r.root_code; ntok += len(o.outputs[0].token_ids)
-        recs.append(dict(trace_id=r.trace_id, true=r.root_code, pred=" ".join(codes), n_tok=len(o.outputs[0].token_ids), cut=o.outputs[0].finish_reason == "length", fac=r.fac, think_chars=len(th)))
-    d = pd.DataFrame(recs); d.to_csv(f"{WORK}/diag27_gold_cands_think.csv", index=False)
-    wrong = d[~d.fac]
-    w_score = np.mean([1 / (p.split().index(t) + 1) if t in p.split() else 0 for t, p in zip(wrong.true, wrong.pred)])
-    summary["diag_think"] = dict(map3=score / len(S), top1=hit1 / len(S), map3_wrong=float(w_score), gen_tok_s=ntok / dt, s_per_row=dt / len(S), cut=float(d.cut.mean()))
-    print(f"[DIAG27 think] {dt / len(S):.2f} s/row | gen {ntok / dt:.0f} tok/s | mean gen tok {ntok / len(S):.0f} | cut {d.cut.mean():.2f} | MAP@3 {score / len(S):.4f} | top1 {hit1 / len(S):.3f} | MAP@3 wrong rows {w_score:.4f}", flush=True)
+    # ---------------- (2) BUDGET-FORCED reasoning diagnosis on all 150 rows: think up to B tokens, then force "</think>\n\nFINAL:" and decode the codes
+    def budget_forced(llm, proc, rows, budget, tag):
+        sp_a = SamplingParams(temperature=0.6, top_p=0.95, top_k=20, max_tokens=budget, seed=SEED)
+        sp_b = SamplingParams(temperature=0.0, max_tokens=28, seed=SEED)
+        prompts = [build_diag(proc, r, train[train.trace_id != r.trace_id], True)[0] for r in rows.itertuples()]
+        t1 = time.time(); outs = llm.generate(prompts, sp_a, use_tqdm=False)
+        cont, idx = [], []
+        finals = [None] * len(rows)
+        for i, o in enumerate(outs):
+            txt = o.outputs[0].text
+            if "</think>" in txt and parse_codes(txt.split("</think>")[-1]):
+                finals[i] = txt.split("</think>")[-1]
+            else:
+                body = txt.replace("</think>", "")
+                cont.append(prompts[i] + body + "\n\nI have to decide now.\n</think>\n\nFINAL:"); idx.append(i)
+        if cont:
+            outs2 = llm.generate(cont, sp_b, use_tqdm=False)
+            for i, o in zip(idx, outs2):
+                finals[i] = "FINAL:" + o.outputs[0].text
+        dt = time.time() - t1; ntok = sum(len(o.outputs[0].token_ids) for o in outs)
+        recs, score, hit1 = [], 0.0, 0
+        for r, f, o in zip(rows.itertuples(), finals, outs):
+            codes = parse_codes(f or "")
+            if r.root_code in codes: score += 1 / (codes.index(r.root_code) + 1)
+            hit1 += bool(codes) and codes[0] == r.root_code
+            recs.append(dict(trace_id=r.trace_id, true=r.root_code, pred=" ".join(codes), n_tok=len(o.outputs[0].token_ids), forced=f is not None and f.startswith("FINAL:"), fac=r.fac))
+        d = pd.DataFrame(recs); d.to_csv(f"{WORK}/diag_{tag}.csv", index=False)
+        wrong = d[~d.fac]
+        w_score = np.mean([1 / (p.split().index(t) + 1) if t in p.split() else 0 for t, p in zip(wrong.true, wrong.pred)])
+        res = dict(map3=score / len(rows), top1=hit1 / len(rows), map3_wrong=float(w_score), gen_tok_s=ntok / dt, s_per_row=dt / len(rows), forced_share=float(d.forced.mean()),
+                   empty=float((d.pred == "").mean()))
+        print(f"[{tag}] budget {budget} | {dt / len(rows):.2f} s/row | gen {ntok / dt:.0f} tok/s | forced {d.forced.mean():.2f} | empty {res['empty']:.2f} | "
+              f"MAP@3 {res['map3']:.4f} | top1 {res['top1']:.3f} | MAP@3 wrong rows {w_score:.4f}", flush=True)
+        return res
+    summary["diag27_budget700"] = budget_forced(llm, proc, S, 700, "27b_budget700")
+    json.dump(summary, open(f"{WORK}/summary27.json", "w"), indent=1)
+    summary["diag27_budget1500"] = budget_forced(llm, proc, S, 1500, "27b_budget1500")
     json.dump(summary, open(f"{WORK}/summary27.json", "w"), indent=1)
     # ---------------- (3) image reading with the 27B (vision tower bf16->fp16): 50 images, CER vs gold
     try:
@@ -275,6 +297,27 @@ def main():
         print(f"[OCR27] {dt / 50:.2f} s/img | CER mean {np.mean(cers):.3f} median {np.median(cers):.3f} | empty {summary['ocr']['nan_like']:.2f}", flush=True)
     except Exception as e:
         print("IMAGE ENGINE FAILED", repr(e)[:1000], flush=True); summary["ocr"] = "failed"
+    json.dump(summary, open(f"{WORK}/summary27.json", "w"), indent=1)
+    # ---------------- (4) same budget-forced diagnosis with the 9B for a direct comparison (if attached)
+    try:
+        shutdown_tmp = None
+        try:
+            from vllm.distributed.parallel_state import destroy_model_parallel; destroy_model_parallel()
+        except Exception:
+            pass
+        del llm; gc.collect(); torch.cuda.empty_cache()
+        M9 = None
+        for cfg9 in glob.glob("/kaggle/input/**/config.json", recursive=True):
+            try:
+                if json.load(open(cfg9)).get("model_type") == "qwen3_5" and "27b" not in cfg9.lower():
+                    M9 = os.path.dirname(cfg9); break
+            except Exception:
+                pass
+        if M9:
+            llm, proc = boot(M9, False, False, 4096, 24)
+            summary["diag9_budget700"] = budget_forced(llm, proc, S, 700, "9b_budget700")
+    except Exception as e:
+        print("9B COMPARISON FAILED", repr(e)[:600], flush=True)
     json.dump(summary, open(f"{WORK}/summary27.json", "w"), indent=1)
     print("SUMMARY27", json.dumps(summary, indent=1), f"| total {(time.time() - t0) / 60:.1f} min", flush=True)
 

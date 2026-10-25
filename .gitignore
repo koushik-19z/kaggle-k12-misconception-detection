@@ -6,17 +6,14 @@ data/
 *.jpg
 *.jpeg
 *.png
-# caches / outputs
+# caches / outputs / local model weights
 outputs/
 models/
-adapters/
+.cache/
+*.npy
 *.pkl
 __pycache__/
 *.pyc
-*.npy
-# Spark results travel through the private repo (text-only derived files)
-!results/**
-!results/**/*.npy
 # secrets
 *.token
 .env

@@ -12,5 +12,5 @@
   "dataset_sources": [],
   "competition_sources": ["misconception-detection-in-k-12-student-math-workings"],
   "kernel_sources": ["koushikrudra/mis-fetch-qwen38-27b-awq"],
-  "model_sources": []
+  "model_sources": ["shelterw/qwen3.5/Transformers/qwen3.5-9b/1"]
 }
