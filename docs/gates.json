@@ -1,0 +1,22 @@
+{
+  "written": "2026-10-25",
+  "purpose": "Pre-registered decision rules, fixed BEFORE the leaderboard is read, so neither submission is tuned on the 1,000-row public split.",
+  "reader_go_no_go": {
+    "cer_mean_max": 0.30,
+    "match_accuracy_min": 0.90,
+    "note": "measured on the held-out third of each reader fold; CER after stripping L# prefixes and [bracket notes]"
+  },
+  "submission_1": {
+    "nested_oof_map3_min": 0.74,
+    "test_none_share_top1_range": [0.29, 0.39],
+    "test_reader_match_yes_share_range": [0.29, 0.40],
+    "diagnoser_vs_prior_top1_disagreement_range": [0.20, 0.45],
+    "deadline": "2026-11-08"
+  },
+  "submission_2": {
+    "rule": "highest nested-OOF configuration that differs from submission 1 by >= 0.003 nested OOF or by member set; otherwise submission 1 members with the alternative stacker",
+    "lb_hedge": "if submission 1 public score < nested OOF - 0.03, shrink gate strength beta and diagnoser weights by 25% toward the prior (fixed rule, no LB search)",
+    "deadline": "2026-11-15"
+  },
+  "noise_floor": "public LB differences below 0.012 are sampling noise (1,000 rows) and never drive a decision"
+}

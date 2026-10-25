@@ -1,0 +1,56 @@
+# Misconception Detection in K-12 Student Math Workings — approach & code
+
+Kaggle community competition by CoLearn Lab (deadline 2026-11-17). Input: a phone photo of an Indonesian student's handwritten maths
+working plus the question and answer key; target: the ROOT misconception code (75-code taxonomy or `NONE`), scored by MAP@3.
+Rules that shape everything here: the final solution must run **offline** (no API calls at test time), hand-labelling test is banned,
+and the host reproduces top-10 solutions by inference only. All compute is Kaggle's free GPU T4 x2 (fp16, 30 GPU-h/week).
+
+## Where the score lives (measured on train, 5-fold OOF)
+| component | MAP@3 |
+|---|---|
+| all-NONE | 0.337 |
+| smoothed question->topic->global prior | 0.522 |
+| prior + PERFECT "final answer equals key" gate | 0.638 |
+| TF-IDF + LR on GOLD transcripts (text-route yardstick) | 0.559 |
+| candidate list prior top-16 + same-question codes + NONE | contains the truth for 0.919 of rows |
+
+`P(NONE | final answer correct) = 0.942`, `P(NONE | wrong) = 0.019`: deciding NONE is almost entirely an answer check.
+Everything above 0.64 has to come from reading the handwriting and diagnosing wrong-answer rows.
+
+## Pipeline
+1. **Reader** (`kernels/reader_train`): Qwen3-VL-8B-Instruct, QLoRA (nf4 language model, fp16 vision tower, plain HF + PEFT, fp16 autocast),
+   trained on the 1,500 gold line transcriptions to emit `L# | ...` lines + `FINAL | <student answer>` + `MATCH | YES/NO`.
+   3-fold "rfold" split so every train row gets a machine transcript from a model that never saw it; R* on all rows for test.
+   Held-out / test transcription runs in vLLM (TP=2) with the LoRA adapter; `p_match` = P(YES) at the MATCH token.
+2. **Answer gate** (`src/answers.py`, `src/stack.py`): 3-state symbolic matcher (exact form / same value / none) on the reader's FINAL line
+   (P(correct | exact) = 0.977 on gold), reader `p_match`, prior P(NONE | question) -> nested logistic regression -> log-odds of NONE.
+3. **Diagnoser members** (each an aligned 1500x76 OOF matrix + 3498x76 test matrix):
+   - `src/tfidf_member.py`: TF-IDF word+char LR on transcript + question context (trained on gold + machine copies, scored on machine).
+   - `kernels/textclf_train`: Qwen3-4B LoRA + 76-way head on question/key/transcript/answer-check text (gold + machine copies).
+   - `kernels/diag_runner`: vLLM diagnoser (Qwen3.8-27B-AWQ-INT4 or Qwen3.5-9B) with same-question gold exemplars and a prior-derived
+     candidate list; letter log-prob or budget-forced reasoning mode.
+   - hierarchical prior (`src/common.py`).
+4. **Stack** (`src/stack.py`): `s_c = sum_m w_m log P_m(c) + [c==NONE](b0 + beta * logit p_none)`, COBYLA on MAP@3, evaluated nested
+   (fit on 4 folds of OOF rows, scored on the 5th), refit on all rows for test. Pre-registered gates in `docs/gates.json`.
+
+## Measured so far
+- Smoke 1 (Qwen3.5-9B zero-shot, vLLM fp16 T4x2): OCR 1.0 s/img, CER mean 0.22 / median 0.14; yes/no answer check 0.833;
+  letter-log-prob diagnosis without thinking = 0.528 on gold text (flat vs the prior).
+- Smoke 2: Qwen3.5-9B thinking never finishes within 1,400 tokens (100% truncated) -> reasoning mode needs budget forcing.
+- Reader smoke (Qwen3-VL-8B nf4, HF): zero-shot CER 0.35 but MATCH flag already 0.88 accurate; QLoRA trains at 5.2 s/sample, 9.6 GB, no NaN.
+
+## Layout
+```
+src/            common.py (metric, folds, priors)  answers.py (matcher)  prompts.py  vllm_utils.py  stack.py  tfidf_member.py  prepare.py
+kernels/        one folder per Kaggle kernel: body.py + kernel-metadata.json (+ the bundled script built by tools/build_kernel.py)
+tools/          kaggle_run.py (push/wait/fetch)  build_kernel.py  gh_push.py  nb_to_text.py
+analysis/       CPU analyses (EDA, oracles, candidate recall, image stats, matcher dev)
+docs/           PLAN.md, gates.json
+public_kernels/ text dumps of the public notebooks that were studied
+```
+Competition data, images, transcripts and model weights are never committed (see `.gitignore`); the host's data terms forbid redistribution.
+
+## Reproduction (host)
+Run the Kaggle kernels with internet off in this order, attaching the referenced Kaggle Models / kernel outputs:
+reader inference (`mis-reader-train`, task=infer, adapter from the training kernel) -> text classifier test inference -> diagnoser runner
+on test -> `src/stack.py` (CPU). Exact kernel refs, versions and seeds are listed in `docs/PLAN.md` and the kernel metadata files.
