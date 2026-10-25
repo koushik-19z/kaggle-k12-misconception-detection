@@ -473,11 +473,13 @@ def make_rows(train, test, reader_oof, reader_test, classes):
         lvl = answers_match(gold_last_line(r.transcription_steps), r.correct_answer)
         rows.append(dict(trace_id=r.trace_id, fold=r.fold, label=c2i[r.root_code], machine=0, text=build_input(r, r.transcription_steps, False, lvl)))
     if reader_oof is not None:
-        ro = reader_oof.set_index("trace_id")
-        for r in train.itertuples():
-            if r.trace_id in ro.index:
-                x = ro.loc[r.trace_id]; lvl = answers_match(str(x.get("final", "")), r.correct_answer)
-                rows.append(dict(trace_id=r.trace_id, fold=r.fold, label=c2i[r.root_code], machine=1, text=build_input(r, x["text"], True, lvl, float(x.get("p_match", float("nan"))))))
+        tr_idx = {r.trace_id: r for r in train.itertuples()}
+        for x in reader_oof.itertuples():
+            r = tr_idx.get(x.trace_id)
+            if r is None: continue
+            lvl = answers_match(str(getattr(x, "final", "")), r.correct_answer); pm = getattr(x, "p_match", float("nan"))
+            rows.append(dict(trace_id=r.trace_id, fold=r.fold, label=c2i[r.root_code], machine=1, source=getattr(x, "source", "reader"),
+                             text=build_input(r, x.text, True, lvl, float(pm) if pm == pm else None)))
     trows = []
     if reader_test is not None:
         rt = reader_test.set_index("trace_id")
@@ -504,6 +506,13 @@ def worker(job):
     if CONFIG["use_machine"]:
         parts = sorted(glob.glob("/kaggle/input/**/reader_oof_rf*.csv", recursive=True)) + glob.glob("/kaggle/input/**/reader_oof_all.csv", recursive=True)
         reader_oof = pd.concat([pd.read_csv(p) for p in parts]).drop_duplicates("trace_id") if parts else None
+        # public zero-shot OCR of ALL train rows (attached public kernel output) as additional noise copies
+        pub = glob.glob("/kaggle/input/**/ocr_train_qwen3.5-9b.csv", recursive=True)
+        if pub:
+            po = pd.read_csv(pub[0]).rename(columns={"ocr": "text"}); po["text"] = po["text"].fillna("")
+            po["final"] = po["text"].map(lambda t: next((re.sub(r"^\s*L\d+\s*\|\s*", "", l).strip() for l in reversed(str(t).splitlines()) if l.strip()), ""))
+            po["p_match"] = float("nan"); po["source"] = "public"
+            reader_oof = pd.concat([reader_oof.assign(source="reader"), po]) if reader_oof is not None else po
         p = glob.glob("/kaggle/input/**/reader_test.csv", recursive=True); reader_test = pd.read_csv(p[0]) if p else None
         print("machine transcripts: oof", 0 if reader_oof is None else len(reader_oof), "| test", 0 if reader_test is None else len(reader_test), flush=True)
     rows, trows = make_rows(train, test, reader_oof, reader_test, classes)
@@ -523,7 +532,8 @@ def worker(job):
         tr_rows, va_rows = rows, []
     else:
         k = int(job[-1]); tr_rows = [r for r in rows if r["fold"] != k]; va_rows = [r for r in rows if r["fold"] == k and r["machine"] == 0]
-        va_rows_m = [r for r in rows if r["fold"] == k and r["machine"] == 1]
+        va_rows_m = [r for r in rows if r["fold"] == k and r["machine"] == 1 and r.get("source") == "reader"]
+        va_rows_p = [r for r in rows if r["fold"] == k and r["machine"] == 1 and r.get("source") == "public"]
     counts = np.bincount([r["label"] for r in tr_rows], minlength=K) + 1.0
     with torch.no_grad(): head[2].bias.copy_(torch.log(torch.tensor(counts / counts.sum())).float())
     params = [p for p in model.parameters() if p.requires_grad]
@@ -574,7 +584,7 @@ def worker(job):
         else:
             print(f"[{job}] no reader_test.csv attached: no test predictions (train-only run)", flush=True)
     else:
-        for tag, rws in [("gold", va_rows), ("machine", va_rows_m)]:
+        for tag, rws in [("gold", va_rows), ("machine", va_rows_m), ("public", va_rows_p)]:
             if not rws: continue
             P = predict(rws); y = np.array([r["label"] for r in rws])
             top = np.argsort(-P, 1)[:, :3]; hit = top == y[:, None]; sc = np.where(hit.any(1), 1 / (hit.argmax(1) + 1), 0).mean()
@@ -608,7 +618,7 @@ def main():
     # assemble OOF matrices
     DATA = find_data_dir(); train = pd.read_csv(f"{DATA}/train.csv"); tax = pd.read_csv(f"{DATA}/taxonomy_v1.csv")
     classes = sorted(set(tax.id) | {"NONE"}); c2i = {c: i for i, c in enumerate(classes)}; idx = {t: i for i, t in enumerate(train.trace_id)}
-    for tag in ["gold", "machine"]:
+    for tag in ["gold", "machine", "public"]:
         parts = sorted(glob.glob(f"{WORK}/textclf_oof_f*_{tag}.npy"))
         if not parts: continue
         M = np.zeros((len(train), len(classes)), np.float32); seen = np.zeros(len(train), bool)
