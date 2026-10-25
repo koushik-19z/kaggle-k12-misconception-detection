@@ -52,7 +52,12 @@ extra gate features (key anywhere in the OCR, lengths), pairwise-ranking stacker
 test rows with identical OCR answers (`--pool`). An independent leakage review of the stacking code found no label leak; the known optimism
 (public baseline's blend weights tuned on all OOF rows) is bounded at about 0.01.
 
-CPU-only ceiling with the public zero-shot OCR is therefore ~0.62 public. The week-by-week GPU plan to get towards 0.80 is in `docs/NEXT_WEEK.md`.
+Also tested under a 10-minute-per-run GPU cap (`kernels/textclf_e5`): a fine-tuned multilingual-e5-base classifier on question/key/transcript
+text (3 rfold models + full, ~9 min per run). OOF 0.532 alone (0.540 on the reader's transcripts vs 0.518 on the public OCR), nested stack
+unchanged (0.600 vs 0.604). And the vision reader cannot be chunked at that cap: pip + vLLM engine start cost ~13 min per run before the
+first image (`outputs/reader_infer` log), so a 10-minute run transcribes nothing.
+
+CPU-only / short-run ceiling with the public zero-shot OCR is therefore ~0.62 public. The plateau is OCR quality on wrong-answer rows. The week-by-week GPU plan to get towards 0.80 is in `docs/NEXT_WEEK.md`.
 
 ## Layout
 ```
