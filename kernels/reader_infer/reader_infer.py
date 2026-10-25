@@ -451,7 +451,7 @@ CONFIG = dict(
     infer_split="test",           # infer: "test" | "train"
     adapter_hint="adapter_star",  # infer: folder name of the adapter under /kaggle/input/**
     stall_minutes=25, seed=42,
-    time_budget_min=10.0, infer_chunk=48, infer_seqs=32, infer_eager=False,   # infer: stop starting chunks past this elapsed time
+    time_budget_min=85.0, infer_chunk=64, infer_seqs=32, infer_eager=False,   # infer: stop starting chunks past this elapsed time (one ~90 min run)
 )
 WORK = "/kaggle/working"
 MIN_PIXELS = 256 * 32 * 32
@@ -682,7 +682,8 @@ def main():
     role = os.environ.get("READER_ROLE")
     if role == "train":
         return train_worker(os.environ["READER_JOB"])
-    pip("bitsandbytes>=0.45", "peft>=0.14", "accelerate")
+    if CONFIG["task"] == "train":
+        pip("bitsandbytes>=0.45", "peft>=0.14", "accelerate")
     DATA = find_data_dir(); train = pd.read_csv(f"{DATA}/train.csv"); train["rfold"] = rfold_split(train)
     MODEL = find_model_dir(model_type="qwen3_vl")
     if CONFIG["task"] == "train":

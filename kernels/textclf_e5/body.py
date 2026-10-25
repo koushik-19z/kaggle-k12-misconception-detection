@@ -98,14 +98,15 @@ def main():
             return self.head((o * m).sum(1) / m.sum(1))
 
     def run_job(job):
-        outdir = f"{WORK}/textclf_e5_{job}"; os.makedirs(outdir, exist_ok=True)
-        # resume from an attached copy (cache dataset) if present
-        prev = [p for p in glob.glob(f"/kaggle/input/**/textclf_e5_{job}/state.json", recursive=True)]
+        state_path = f"{WORK}/textclf_e5_{job}_state.json"; model_path = f"{WORK}/textclf_e5_{job}_model.pt"
+        # resume from an attached copy (cache dataset / previous output) if present
+        prev = [p for p in glob.glob(f"/kaggle/input/**/textclf_e5_{job}_state.json", recursive=True)]
         state = {"epoch": 0}
         if prev:
-            state = json.load(open(prev[0])); print(f"[{job}] found checkpoint at epoch {state['epoch']}", flush=True)
+            state = json.load(open(prev[0])); print(f"[{job}] found checkpoint at epoch {state['epoch']} done={state.get('done')}", flush=True)
         if state.get("done"):
-            print(f"[{job}] already done", flush=True); return True
+            json.dump(state, open(state_path, "w")); print(f"[{job}] already done", flush=True); return True
+        prev_model = [p for p in glob.glob(f"/kaggle/input/**/textclf_e5_{job}_model.pt", recursive=True)]
         if job == "full":
             tr_ids = list(train.trace_id); ho = train.iloc[:0]
         else:
@@ -113,10 +114,10 @@ def main():
         rows = [(gold_text[t], y_all[i]) for i, t in enumerate(train.trace_id) if t in set(tr_ids)]
         rows += [(mach_text[t], y_all[i]) for i, t in enumerate(train.trace_id) if t in set(tr_ids) and mach_text[t]]
         model = Clf().to(0)
-        if prev:
-            model.load_state_dict(torch.load(os.path.join(os.path.dirname(prev[0]), "model.pt"), map_location="cuda:0"))
+        if prev and prev_model and state["epoch"] > 0:
+            model.load_state_dict(torch.load(prev_model[0], map_location="cuda:0"))
         counts = np.bincount([y for _, y in rows], minlength=K) + 1.0
-        if not prev:
+        if not (prev and prev_model and state["epoch"] > 0):
             with torch.no_grad(): model.head[1].bias.copy_(torch.log(torch.tensor(counts / counts.sum())).float())
         opt = torch.optim.AdamW([{"params": model.enc.parameters(), "lr": CONFIG["lr"]}, {"params": model.head.parameters(), "lr": CONFIG["head_lr"]}], weight_decay=0.01)
         steps_per_epoch = math.ceil(len(rows) / CONFIG["bs"]); total = steps_per_epoch * CONFIG["epochs"]
@@ -127,7 +128,7 @@ def main():
         for ep in range(state["epoch"], CONFIG["epochs"]):
             if (time.time() - T0) / 60 > CONFIG["time_budget_min"] - 1.8:
                 print(f"[{job}] out of time before epoch {ep}; checkpoint kept at epoch {state['epoch']}", flush=True)
-                torch.save(model.state_dict(), f"{outdir}/model.pt"); json.dump(state, open(f"{outdir}/state.json", "w")); return False
+                torch.save(model.state_dict(), model_path); json.dump(state, open(state_path, "w")); return False
             model.train(); order = np.random.RandomState(CONFIG["seed"] + ep).permutation(len(rows)); t1 = time.time(); losses = []
             for i in range(0, len(order), CONFIG["bs"]):
                 b = [rows[j] for j in order[i:i + CONFIG["bs"]]]
@@ -137,7 +138,7 @@ def main():
                 opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); scaler.step(opt); scaler.update(); sched.step(); losses.append(loss.item())
             state["epoch"] = ep + 1
-            torch.save(model.state_dict(), f"{outdir}/model.pt"); json.dump(state, open(f"{outdir}/state.json", "w"))
+            torch.save(model.state_dict(), model_path); json.dump(state, open(state_path, "w"))
             print(f"[{job}] epoch {ep + 1}: loss {np.mean(losses):.3f} | {time.time() - t1:.0f}s | elapsed {(time.time() - T0) / 60:.1f} min", flush=True)
         # predictions
         model.eval()
@@ -159,7 +160,9 @@ def main():
             n_m = sum(1 for t in ho.trace_id if mach_text[t])
             print(f"[{job}] OOF on machine transcripts ({n_m}/{len(ho)} machine) MAP@3 {sc:.4f} top1 {(top[:, 0] == y).mean():.3f}", flush=True)
             np.save(f"{WORK}/textclf_e5_oof_{job}.npy", P); pd.DataFrame({"trace_id": ho.trace_id}).to_csv(f"{WORK}/textclf_e5_oof_{job}_ids.csv", index=False)
-        state["done"] = True; json.dump(state, open(f"{outdir}/state.json", "w"))
+        state["done"] = True; json.dump(state, open(state_path, "w"))
+        if os.path.exists(model_path):
+            os.remove(model_path)  # finished jobs ship only their predictions (1.1 GB checkpoints are not needed downstream)
         del model; torch.cuda.empty_cache(); return True
 
     for job in CONFIG["jobs"]:

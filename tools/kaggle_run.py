@@ -17,10 +17,17 @@ except Exception:
     pass
 
 
-def sh(*args, check=True):
-    r = subprocess.run(["kaggle", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    out = (r.stdout or "") + (r.stderr or "")
-    out = "\n".join(l for l in out.splitlines() if "outdated `kaggle` version" not in l)
+def sh(*args, check=True, retries=6):
+    """Run a kaggle CLI command; retry on transient network errors (DNS failures, resets, 5xx)."""
+    for attempt in range(retries):
+        r = subprocess.run(["kaggle", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        out = (r.stdout or "") + (r.stderr or "")
+        out = "\n".join(l for l in out.splitlines() if "outdated `kaggle` version" not in l)
+        transient = any(k in out for k in ("getaddrinfo failed", "NameResolutionError", "Connection aborted", "ConnectionResetError", "Max retries exceeded", "502", "503", "504", "timed out"))
+        if r.returncode == 0 or not transient or attempt == retries - 1:
+            break
+        print(f"  transient network error on `kaggle {' '.join(args[:2])}`, retry {attempt + 1}/{retries} in {20 * (attempt + 1)}s", flush=True)
+        time.sleep(20 * (attempt + 1))
     if check and r.returncode != 0:
         raise RuntimeError(out)
     return out
