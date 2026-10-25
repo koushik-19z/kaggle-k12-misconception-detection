@@ -278,40 +278,43 @@ def answers_match(student, key) -> int:
     return 0
 
 
-# ================= kernel body =================
-# BUNDLE: common, answers
-# Reader production kernel (GPU T4 x2): QLoRA Qwen3-VL-8B-Instruct reader (gold "L# | ..." lines + FINAL + MATCH), plain HF + PEFT + bnb fp16.
-#   task "train":  spawns one worker per GPU; each worker trains on rows with rfold != k (or ALL rows for "star"), saves the adapter per epoch,
-#                  then transcribes its held-out third -> reader_oof_rf{k}.csv (text, final, match_flag, p_match). Resumable per epoch.
-#   task "infer":  loads an attached adapter (R*) and transcribes test (or train) rows in two GPU shards -> reader_<split>.csv.
-# Edit CONFIG, build with tools/build_kernel.py, push. Outputs stay private (transcripts of competition images).
-import os, re, sys, json, math, time, glob, random, subprocess
-import numpy as np, pandas as pd
+# ================= module: vllm_utils =================
 
-CONFIG = dict(
-    task="train",                 # "train" | "infer"
-    jobs=["rf0", "rf1"],          # train: up to 2 jobs run concurrently (one per GPU): rf0/rf1/rf2/star
-    epochs=2, lr=1e-4, r=16, alpha=32, ga=8, max_pixels=768 * 768, max_new=400, batch_infer=4,
-    infer_split="test",           # infer: "test" | "train"
-    adapter_hint="adapter_star",  # infer: folder name of the adapter under /kaggle/input/**
-    seed=42,
-)
-WORK = "/kaggle/working"
-MIN_PIXELS = 256 * 32 * 32
-PROMPT = ("Transcribe this Indonesian student's handwritten maths working EXACTLY as written, line by line, in the format \"L1 | ...\". "
-          "Keep every mistake; never solve or correct anything; use simple LaTeX for fractions, powers and roots; write crossed-out text as "
-          "[crossed out: ...] and describe drawings or tables in [brackets]. After the lines write \"FINAL | <the student's final answer exactly as "
-          "written, or ?>\" and then \"MATCH | YES\" if that final answer equals the answer key, else \"MATCH | NO\".\n"
-          "Grade {g} | Topic: {topic}\nQuestion: {q}\nAnswer key: {key}")
+import glob, importlib.util, json, math, os, re, subprocess, sys, time
+import pandas as pd
+
+VLLM_VERSION = "vllm==0.31.0"
 
 
 def pip(*pkgs):
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs], check=True)
 
 
-def find_local_model(model_type, root="/kaggle/input", max_depth=7):
-    for depth in range(1, max_depth + 1):
-        for cfg in sorted(glob.glob(os.path.join(root, *["*"] * depth, "config.json"))):
+def gpu_info():
+    out = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader"], capture_output=True, text=True).stdout
+    return out.strip().splitlines()
+
+
+def ensure_vllm():
+    """Install vLLM from an attached wheel folder if present (internet off), else from PyPI."""
+    if importlib.util.find_spec("vllm") is None:
+        whl = next((p for d in range(1, 7) for p in glob.glob("/kaggle/input/" + "*/" * d + "vllm-*.whl")), None)
+        args = ["--no-index", "--find-links", os.path.dirname(whl), VLLM_VERSION] if whl else [VLLM_VERSION]
+        print("installing vllm from", args[0], flush=True)
+        pip(*args)
+    for mod in ["torchaudio", "torchcodec"]:
+        if importlib.util.find_spec(mod) is None:
+            continue
+        r = subprocess.run([sys.executable, "-c", f"import {mod}"], capture_output=True, text=True)
+        if r.returncode:
+            subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", mod], check=True)
+
+
+def find_model_dir(name_part: str = None, model_type: str = None, root="/kaggle/input"):
+    for cfg in sorted(glob.glob(f"{root}/**/config.json", recursive=True)):
+        if name_part and name_part.lower() in cfg.lower():
+            return os.path.dirname(cfg)
+        if model_type:
             try:
                 if json.load(open(cfg)).get("model_type") == model_type:
                     return os.path.dirname(cfg)
@@ -323,6 +326,139 @@ def find_local_model(model_type, root="/kaggle/input", max_depth=7):
 def find_data_dir():
     c = [p for p in glob.glob("/kaggle/input/**/train.csv", recursive=True) if os.path.exists(os.path.join(os.path.dirname(p), "taxonomy_v1.csv"))]
     return os.path.dirname(c[0])
+
+
+def load_image(path, max_pixels):
+    from PIL import Image, ImageOps
+    im = Image.open(path)
+    s = math.sqrt(max_pixels / (im.width * im.height))
+    if s < 1:
+        im.draft("RGB", (int(im.width * s), int(im.height * s)))
+    im = ImageOps.exif_transpose(im).convert("RGB")
+    s = math.sqrt(max_pixels / (im.width * im.height))
+    if s < 1:
+        im = im.resize((max(32, int(im.width * s)), max(32, int(im.height * s))), Image.BICUBIC)
+    return im
+
+
+def boot_engine(model_dir, with_images: bool, max_len: int, max_seqs: int, max_pixels=768 * 768, ladder=None, seed=42):
+    """Try a ladder of engine configurations; returns (llm, processor, config_used)."""
+    from vllm import LLM
+    from transformers import AutoProcessor
+    import torch
+    tp = max(1, len(gpu_info()))
+    ladder = ladder or [dict(eager=False), dict(eager=True), dict(eager=True, max_seqs=max(4, max_seqs // 2), max_len=max(2048, max_len - 1024))]
+    last = None
+    for step in ladder:
+        eager = step.get("eager", False); ms = step.get("max_seqs", max_seqs); ml = step.get("max_len", max_len)
+        kw = dict(model=model_dir, dtype="half", tensor_parallel_size=tp, seed=seed, max_model_len=ml, max_num_seqs=ms, gpu_memory_utilization=0.90,
+                  enforce_eager=eager, mamba_ssm_cache_dtype="float32", max_logprobs=40, limit_mm_per_prompt={"image": 1 if with_images else 0, "video": 0},
+                  disable_custom_all_reduce=True)
+        if with_images:
+            kw["mm_processor_kwargs"] = {"min_pixels": 256 * 32 * 32, "max_pixels": max_pixels}
+        if not eager:
+            kw["max_cudagraph_capture_size"] = ms
+        try:
+            t = time.time(); llm = LLM(**kw)
+            print(f"engine up in {time.time() - t:.0f}s: eager={eager} max_len={ml} max_seqs={ms} images={with_images}", flush=True)
+            proc = AutoProcessor.from_pretrained(model_dir)
+            if with_images:
+                ip = proc.image_processor; ip.size = {"shortest_edge": 256 * 32 * 32, "longest_edge": max_pixels}
+            return llm, proc, dict(eager=eager, max_len=ml, max_seqs=ms)
+        except Exception as e:  # noqa
+            last = e; print("BOOT FAILED", step, repr(e)[:600], flush=True)
+            try:
+                from vllm.distributed.parallel_state import destroy_model_parallel; destroy_model_parallel()
+            except Exception:
+                pass
+            import gc; gc.collect(); torch.cuda.empty_cache()
+    raise RuntimeError(f"all engine configurations failed: {last!r}")
+
+
+def shutdown_engine(llm):
+    import torch, gc
+    try:
+        from vllm.distributed.parallel_state import destroy_model_parallel; destroy_model_parallel()
+    except Exception:
+        pass
+    del llm; gc.collect(); torch.cuda.empty_cache()
+
+
+def chat(proc, content, think: bool):
+    return proc.apply_chat_template([{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True, enable_thinking=think)
+
+
+class ChunkCache:
+    """Per-row CSV cache: rows already present (same trace_id + same key) are skipped; flushed after every chunk."""
+
+    def __init__(self, path: str, key_col: str = "cache_key"):
+        self.path, self.key_col = path, key_col
+        self.rows = {}
+        srcs = [path] + sorted({p for d in range(1, 7) for p in glob.glob("/kaggle/input/" + "*/" * d + os.path.basename(path))})
+        for p in srcs:
+            if os.path.exists(p):
+                d = pd.read_csv(p)
+                for rec in d.to_dict("records"):
+                    self.rows.setdefault(rec["trace_id"], rec)
+        if self.rows:
+            print(f"cache {os.path.basename(path)}: restored {len(self.rows)} rows", flush=True)
+
+    def has(self, trace_id, key=None):
+        r = self.rows.get(trace_id)
+        return r is not None and (key is None or str(r.get(self.key_col, "")) == str(key))
+
+    def put(self, rec: dict):
+        self.rows[rec["trace_id"]] = rec
+
+    def flush(self):
+        pd.DataFrame(list(self.rows.values())).to_csv(self.path, index=False)
+
+    def frame(self):
+        return pd.DataFrame(list(self.rows.values()))
+
+
+def generate_chunked(llm, requests, sampling, cache: ChunkCache, make_record, chunk=64, label="gen"):
+    """requests: list of (trace_id, cache_key, request_dict_or_prompt). make_record(trace_id, output) -> dict."""
+    todo = [(t, k, q) for t, k, q in requests if not cache.has(t, k)]
+    print(f"[{label}] cached {len(requests) - len(todo)} | todo {len(todo)}", flush=True)
+    t0 = time.time(); n_tok = 0
+    for i in range(0, len(todo), chunk):
+        part = todo[i:i + chunk]
+        outs = llm.generate([q for _, _, q in part], sampling, use_tqdm=False)
+        for (t, k, _), o in zip(part, outs):
+            rec = make_record(t, o); rec["trace_id"] = t; rec[cache.key_col] = k
+            n_tok += len(o.outputs[0].token_ids); cache.put(rec)
+        cache.flush()
+        el = time.time() - t0; done = i + len(part)
+        print(f"[{label}] {done}/{len(todo)} {el / 60:.1f} min | {el / done:.2f} s/row | gen {n_tok / max(el, 1):.0f} tok/s | ETA {el / done * (len(todo) - done) / 60:.1f} min", flush=True)
+    return cache.frame()
+
+
+# ================= kernel body =================
+# BUNDLE: common, answers, vllm_utils
+# Reader production kernel (GPU T4 x2): QLoRA Qwen3-VL-8B-Instruct reader (gold "L# | ..." lines + FINAL + MATCH), plain HF + PEFT + bnb fp16.
+#   task "train": one training worker per GPU (jobs rf0/rf1/rf2/star), checkpoints every 100 samples, watchdog restarts a stalled worker from
+#                 its checkpoint; afterwards the held-out thirds are transcribed with vLLM (TP=2) + the fold adapters -> reader_oof_rf{k}.csv
+#                 (text, final, match_flag, p_match). HF generation is the fallback if vLLM+LoRA fails.
+#   task "infer": vLLM (TP=2) + an attached adapter (R*) transcribes test (or train) -> reader_<split>.csv.
+import os, re, sys, json, math, time, glob, random, subprocess, signal
+import numpy as np, pandas as pd
+
+CONFIG = dict(
+    task="train",                 # "train" | "infer"
+    jobs=["star", "rf0"],         # train: up to 2 jobs concurrently (one per GPU): rf0/rf1/rf2/star
+    epochs=2, lr=1e-4, r=16, alpha=32, ga=8, max_pixels=768 * 768, max_new=400,
+    infer_split="test",           # infer: "test" | "train"
+    adapter_hint="adapter_star",  # infer: folder name of the adapter under /kaggle/input/**
+    stall_minutes=25, seed=42,
+)
+WORK = "/kaggle/working"
+MIN_PIXELS = 256 * 32 * 32
+PROMPT = ("Transcribe this Indonesian student's handwritten maths working EXACTLY as written, line by line, in the format \"L1 | ...\". "
+          "Keep every mistake; never solve or correct anything; use simple LaTeX for fractions, powers and roots; write crossed-out text as "
+          "[crossed out: ...] and describe drawings or tables in [brackets]. After the lines write \"FINAL | <the student's final answer exactly as "
+          "written, or ?>\" and then \"MATCH | YES\" if that final answer equals the answer key, else \"MATCH | NO\".\n"
+          "Grade {g} | Topic: {topic}\nQuestion: {q}\nAnswer key: {key}")
 
 
 def gold_final(t):
@@ -351,19 +487,6 @@ def cer(pred, gold):
     return 1.0 if not b else 1 - difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def load_image(path, max_pixels):
-    from PIL import Image, ImageOps
-    im = Image.open(path)
-    s = math.sqrt(max_pixels / (im.width * im.height))
-    if s < 1:
-        im.draft("RGB", (int(im.width * s), int(im.height * s)))
-    im = ImageOps.exif_transpose(im).convert("RGB")
-    s = math.sqrt(max_pixels / (im.width * im.height))
-    if s < 1:
-        im = im.resize((max(32, int(im.width * s)), max(32, int(im.height * s))), Image.BICUBIC)
-    return im
-
-
 def rfold_split(train):
     from sklearn.model_selection import StratifiedKFold
     vc = train.root_code.value_counts(); strat = train.root_code.where(train.root_code.map(vc) >= 3, "RARE")
@@ -373,8 +496,18 @@ def rfold_split(train):
     return rf
 
 
-# ----------------------------------------------------------------------------- model
-def load_base(model_dir, device=0):
+def user_msg(r):
+    return [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": PROMPT.format(g=r.grade, topic=r.topic_name, q=str(r.question_text)[:600], key=r.correct_answer)}]}]
+
+
+def parse_reader(d):
+    m = re.search(r"FINAL\s*\|\s*(.+)", d); fin = m.group(1).strip() if m else ""
+    mm = re.search(r"MATCH\s*\|\s*(YES|NO)", d)
+    return fin, (mm.group(1) if mm else "")
+
+
+# ----------------------------------------------------------------------------- training worker (HF + PEFT + bnb)
+def load_base_4bit(model_dir, device=0):
     import torch
     from transformers import AutoProcessor, AutoModelForImageTextToText, BitsAndBytesConfig
     proc = AutoProcessor.from_pretrained(model_dir)
@@ -382,76 +515,47 @@ def load_base(model_dir, device=0):
     if hasattr(ip, "min_pixels"): ip.min_pixels, ip.max_pixels = MIN_PIXELS, CONFIG["max_pixels"]
     proc.tokenizer.padding_side = "left"
     bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16,
-                             llm_int8_skip_modules=["visual", "lm_head", "merger"])
+                             llm_int8_skip_modules=["visual", "model.visual", "lm_head", "merger", "deepstack_merger_list"])
     model = AutoModelForImageTextToText.from_pretrained(model_dir, quantization_config=bnb, dtype=torch.float16, device_map={"": device}, attn_implementation="sdpa")
+    n_vis_q = sum(1 for n, m in model.named_modules() if "visual" in n and type(m).__name__ == "Linear4bit")
+    n_q = sum(1 for n, m in model.named_modules() if type(m).__name__ == "Linear4bit")
+    print(f"quantized Linear4bit modules: {n_q} total, {n_vis_q} inside the vision tower", flush=True)
+    if n_vis_q:
+        # keep the vision tower in fp16: reload those weights unquantized
+        print("WARNING: vision tower got quantized; de-quantizing by reloading it in fp16", flush=True)
+        from transformers import AutoModelForImageTextToText as _M
+        ref = _M.from_pretrained(model_dir, dtype=torch.float16, device_map="cpu", attn_implementation="sdpa")
+        import torch.nn as nn
+        for name, mod in list(model.named_modules()):
+            if "visual" in name and type(mod).__name__ == "Linear4bit":
+                src = dict(ref.named_modules())[name]
+                new = nn.Linear(src.in_features, src.out_features, bias=src.bias is not None).to(torch.float16)
+                new.weight.data = src.weight.data.clone().to(torch.float16);
+                if src.bias is not None: new.bias.data = src.bias.data.clone().to(torch.float16)
+                parent = model.get_submodule(name.rsplit(".", 1)[0]); setattr(parent, name.rsplit(".", 1)[1], new.to(device))
+        del ref; import gc; gc.collect()
+        print("vision tower restored to fp16", flush=True)
     return model, proc
-
-
-def user_msg(r):
-    return [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": PROMPT.format(g=r.grade, topic=r.topic_name, q=str(r.question_text)[:600], key=r.correct_answer)}]}]
-
-
-def transcribe(model, proc, rows, img_dir, out_csv, bs=4, resume=True):
-    """Greedy generation + a second forward pass to read P(YES) at the MATCH token. Flushes every batch; resumable."""
-    import torch
-    done = {}
-    if resume and os.path.exists(out_csv):
-        d = pd.read_csv(out_csv); done = {r["trace_id"]: r for r in d.to_dict("records")}; print("resuming", len(done), "rows", flush=True)
-    yes_ids = [t for t in (proc.tokenizer.convert_tokens_to_ids("YES"), proc.tokenizer.convert_tokens_to_ids("ĠYES")) if isinstance(t, int)]
-    no_ids = [t for t in (proc.tokenizer.convert_tokens_to_ids("NO"), proc.tokenizer.convert_tokens_to_ids("ĠNO")) if isinstance(t, int)]
-    model.eval(); todo = [r for r in rows.itertuples() if r.trace_id not in done]; t0 = time.time()
-    for i in range(0, len(todo), bs):
-        b = todo[i:i + bs]
-        texts = [proc.apply_chat_template(user_msg(r), tokenize=False, add_generation_prompt=True) for r in b]
-        imgs = [load_image(f"{img_dir}/{r.image_file}", CONFIG["max_pixels"]) for r in b]
-        with torch.no_grad():
-            inp = proc(text=texts, images=imgs, return_tensors="pt", padding=True).to(model.device)
-            with torch.autocast("cuda", dtype=torch.float16):
-                out = model.generate(**inp, max_new_tokens=CONFIG["max_new"], do_sample=False, repetition_penalty=1.05)
-            gen = out[:, inp["input_ids"].shape[1]:]
-            dec = proc.batch_decode(gen, skip_special_tokens=True)
-            # p_match: forward on prompt + generated text truncated right after "MATCH |"
-            pm = []
-            for j, (r, d) in enumerate(zip(b, dec)):
-                k = d.find("MATCH |")
-                if k < 0:
-                    pm.append(float("nan")); continue
-                prefix = texts[j] + d[:k + len("MATCH |")]
-                e = proc(text=[prefix], images=[imgs[j]], return_tensors="pt").to(model.device)
-                with torch.autocast("cuda", dtype=torch.float16):
-                    lg = model(**e).logits[0, -1].float()
-                ly = torch.logsumexp(lg[yes_ids], 0) if yes_ids else torch.tensor(-1e9); ln = torch.logsumexp(lg[no_ids], 0) if no_ids else torch.tensor(-1e9)
-                pm.append(float(torch.sigmoid(ly - ln)))
-        for r, d, p in zip(b, dec, pm):
-            m = re.search(r"FINAL\s*\|\s*(.+)", d); fin = m.group(1).strip() if m else ""
-            mm = re.search(r"MATCH\s*\|\s*(YES|NO)", d)
-            done[r.trace_id] = dict(trace_id=r.trace_id, text=d, final=fin, match_flag=mm.group(1) if mm else "", p_match=p,
-                                    n_lines=len(re.findall(r"L\d+\s*\|", d)), cut=int(gen.shape[1] >= CONFIG["max_new"]))
-        pd.DataFrame(list(done.values())).to_csv(out_csv, index=False)
-        if (i // bs) % 10 == 0:
-            el = time.time() - t0; n = i + len(b)
-            print(f"  {n}/{len(todo)} {el / n:.2f} s/img ETA {el / n * (len(todo) - n) / 60:.1f} min", flush=True)
-    return pd.DataFrame(list(done.values()))
 
 
 def train_worker(job):
     import torch
     from peft import LoraConfig, get_peft_model, PeftModel
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     t0 = time.time(); rng = np.random.RandomState(CONFIG["seed"])
-    MODEL = find_local_model("qwen3_vl"); DATA = find_data_dir()
+    MODEL = find_model_dir(model_type="qwen3_vl"); DATA = find_data_dir()
     train = pd.read_csv(f"{DATA}/train.csv"); train["rfold"] = rfold_split(train)
-    if job == "star":
-        tr, ho = train, train.iloc[:0]
-    else:
-        k = int(job[-1]); tr, ho = train[train.rfold != k], train[train.rfold == k]
+    tr = train if job == "star" else train[train.rfold != int(job[-1])]
     outdir = f"{WORK}/adapter_{job}"; os.makedirs(outdir, exist_ok=True)
-    model, proc = load_base(MODEL, 0)
-    print(f"[{job}] train {len(tr)} held-out {len(ho)} | loaded in {time.time() - t0:.0f}s", flush=True)
+    state_path = f"{outdir}/state.json"
+    state = json.load(open(state_path)) if os.path.exists(state_path) else {"epoch": 0, "sample": 0, "nans": 0}
+    if state.get("done"):
+        print(f"[{job}] already finished", flush=True); return
+    model, proc = load_base_4bit(MODEL, 0)
+    print(f"[{job}] train rows {len(tr)} | loaded in {time.time() - t0:.0f}s | resume state {state}", flush=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False}); model.enable_input_require_grads()
-    start_epoch = 0
-    if os.path.exists(f"{outdir}/epoch.json"):
-        start_epoch = json.load(open(f"{outdir}/epoch.json"))["epoch"]
-        model = PeftModel.from_pretrained(model, outdir, is_trainable=True); print(f"[{job}] resumed after epoch {start_epoch}", flush=True)
+    if os.path.exists(f"{outdir}/adapter_config.json"):
+        model = PeftModel.from_pretrained(model, outdir, is_trainable=True); print(f"[{job}] adapter restored", flush=True)
     else:
         cfg = LoraConfig(r=CONFIG["r"], lora_alpha=CONFIG["alpha"], lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
                          target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"], exclude_modules=r".*(visual|vision|merger).*")
@@ -460,101 +564,175 @@ def train_worker(job):
         if p.requires_grad: p.data = p.data.float()
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=CONFIG["lr"], weight_decay=0.01); scaler = torch.amp.GradScaler("cuda", init_scale=2 ** 12)
-    steps_per_epoch = math.ceil(len(tr) / CONFIG["ga"]); total = steps_per_epoch * CONFIG["epochs"]
+    GA = CONFIG["ga"]; steps_per_epoch = math.ceil(len(tr) / GA); total = steps_per_epoch * CONFIG["epochs"]
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 10) * max(0.05, 0.5 * (1 + math.cos(math.pi * s / total))))
-    for _ in range(start_epoch * steps_per_epoch):
+    done_steps = state["epoch"] * steps_per_epoch + state["sample"] // GA
+    for _ in range(done_steps):
         sched.step()
-    GA = CONFIG["ga"]; nans = 0; log = []
-    for ep in range(start_epoch, CONFIG["epochs"]):
-        model.train(); order = rng.permutation(len(tr)); t1 = time.time(); losses = []
-        for i, idx in enumerate(order):
-            r = tr.iloc[idx]
-            msgs = user_msg(r) + [{"role": "assistant", "content": [{"type": "text", "text": target_text(r)}]}]
-            full = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
-            prompt = proc.apply_chat_template(user_msg(r), tokenize=False, add_generation_prompt=True)
-            img = load_image(f"{DATA}/images/train/{r.image_file}", CONFIG["max_pixels"])
-            enc = proc(text=[full], images=[img], return_tensors="pt")
-            p_len = proc(text=[prompt], images=[img], return_tensors="pt")["input_ids"].shape[1]
-            labels = enc["input_ids"].clone(); labels[:, :p_len] = -100
-            enc = {kk: v.to(model.device) for kk, v in enc.items()}
-            with torch.autocast("cuda", dtype=torch.float16):
-                loss = model(**enc, labels=labels.to(model.device)).loss / GA
-            if not torch.isfinite(loss):
-                nans += 1; opt.zero_grad(set_to_none=True); continue
-            scaler.scale(loss).backward(); losses.append(loss.item() * GA)
+    if os.path.exists(f"{outdir}/opt.pt"):
+        try:
+            opt.load_state_dict(torch.load(f"{outdir}/opt.pt", map_location="cuda:0")); print(f"[{job}] optimizer restored", flush=True)
+        except Exception as e:
+            print(f"[{job}] optimizer not restored: {e!r}", flush=True)
+
+    def save(ep, sample, nans):
+        model.save_pretrained(outdir); torch.save(opt.state_dict(), f"{outdir}/opt.pt")
+        json.dump({"epoch": ep, "sample": sample, "nans": nans}, open(state_path, "w"))
+
+    nans = state["nans"]
+    for ep in range(state["epoch"], CONFIG["epochs"]):
+        model.train(); order = np.random.RandomState(CONFIG["seed"] + ep).permutation(len(tr)); t1 = time.time(); losses = []
+        start = state["sample"] if ep == state["epoch"] else 0
+        for i in range(start, len(order)):
+            r = tr.iloc[order[i]]
+            try:
+                msgs = user_msg(r) + [{"role": "assistant", "content": [{"type": "text", "text": target_text(r)}]}]
+                full = proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+                prompt = proc.apply_chat_template(user_msg(r), tokenize=False, add_generation_prompt=True)
+                img = load_image(f"{DATA}/images/train/{r.image_file}", CONFIG["max_pixels"])
+                enc = proc(text=[full], images=[img], return_tensors="pt")
+                p_len = proc(text=[prompt], images=[img], return_tensors="pt")["input_ids"].shape[1]
+                labels = enc["input_ids"].clone(); labels[:, :p_len] = -100
+                enc = {kk: v.to(model.device) for kk, v in enc.items()}
+                with torch.autocast("cuda", dtype=torch.float16):
+                    loss = model(**enc, labels=labels.to(model.device)).loss / GA
+                if not torch.isfinite(loss):
+                    nans += 1; opt.zero_grad(set_to_none=True); continue
+                scaler.scale(loss).backward(); losses.append(loss.item() * GA)
+            except torch.cuda.OutOfMemoryError:
+                print(f"[{job}] OOM on sample {i} ({r.trace_id}), skipped", flush=True); opt.zero_grad(set_to_none=True); torch.cuda.empty_cache(); continue
             if (i + 1) % GA == 0 or i == len(order) - 1:
                 scaler.unscale_(opt); gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()
                 if not math.isfinite(gn): nans += 1
                 scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); sched.step()
                 step = (i + 1) // GA
                 if step % 10 == 0:
-                    el = time.time() - t1
-                    print(f"[{job}] ep {ep} step {step}/{steps_per_epoch} loss {np.mean(losses[-GA * 10:]):.3f} gnorm {gn:.2f} nans {nans} | {el / (i + 1):.2f} s/sample | "
-                          f"ETA epoch {el / (i + 1) * (len(order) - i - 1) / 60:.0f} min | peak {torch.cuda.max_memory_allocated(0) / 1e9:.1f} GB", flush=True)
-        model.save_pretrained(outdir); json.dump({"epoch": ep + 1, "loss": float(np.mean(losses[-50:])), "nans": nans}, open(f"{outdir}/epoch.json", "w"))
-        log.append(dict(epoch=ep + 1, loss=float(np.mean(losses)), s_per_sample=(time.time() - t1) / len(order)))
-        print(f"[{job}] epoch {ep + 1} done: loss {np.mean(losses):.3f} | {(time.time() - t1) / 60:.0f} min", flush=True)
-    json.dump(dict(job=job, log=log, nans=nans, config=CONFIG), open(f"{outdir}/train_log.json", "w"), indent=1)
-    model.gradient_checkpointing_disable()
-    if len(ho):
-        d = transcribe(model, proc, ho, f"{DATA}/images/train", f"{WORK}/reader_oof_{job}.csv", bs=CONFIG["batch_infer"])
-        d = d.merge(ho[["trace_id", "transcription_steps", "final_answer_correct", "correct_answer"]], on="trace_id")
-        d["cer"] = [cer(t, g) for t, g in zip(d.text, d.transcription_steps)]
-        fac = d.final_answer_correct.astype(str).str.lower().isin(["true", "1"])
-        sym = np.array([answers_match(f, k) for f, k in zip(d.final.fillna(""), d.correct_answer)])
-        rep = dict(job=job, n=len(d), cer_mean=float(d.cer.mean()), cer_median=float(d.cer.median()), flag_acc=float(((d.match_flag == "YES") == fac).mean()),
-                   pmatch_acc=float(((d.p_match > 0.5) == fac).mean()), sym_exact_acc=float(((sym == 2) == fac).mean()), cut=float(d.cut.mean()), minutes=(time.time() - t0) / 60)
-        json.dump(rep, open(f"{WORK}/reader_oof_{job}_report.json", "w"), indent=1); print(f"[{job}] OOF report", json.dumps(rep), flush=True)
+                    el = time.time() - t1; n_done = i + 1 - start
+                    print(f"[{job}] ep {ep} step {step}/{steps_per_epoch} loss {np.mean(losses[-GA * 10:]):.3f} gnorm {gn:.2f} nans {nans} | {el / max(n_done, 1):.2f} s/sample | "
+                          f"ETA epoch {el / max(n_done, 1) * (len(order) - i - 1) / 60:.0f} min | peak {torch.cuda.max_memory_allocated(0) / 1e9:.1f} GB | {time.strftime('%H:%M:%S')}", flush=True)
+            if (i + 1) % 100 == 0:
+                save(ep, i + 1, nans)
+        save(ep + 1, 0, nans)
+        print(f"[{job}] epoch {ep + 1} done: loss {np.mean(losses) if losses else float('nan'):.3f} | {(time.time() - t1) / 60:.0f} min", flush=True)
+    json.dump({"epoch": CONFIG["epochs"], "sample": 0, "nans": nans, "done": True}, open(state_path, "w"))
+    if os.path.exists(f"{outdir}/opt.pt"):
+        os.remove(f"{outdir}/opt.pt")
     print(f"[{job}] finished in {(time.time() - t0) / 60:.0f} min", flush=True)
 
 
-def infer_worker(shard, n_shards):
-    import torch
-    from peft import PeftModel
-    t0 = time.time(); MODEL = find_local_model("qwen3_vl"); DATA = find_data_dir()
-    split = CONFIG["infer_split"]; df = pd.read_csv(f"{DATA}/{split}.csv")
-    # shard by question so a shard's batches share lengths; stable across runs
-    q_order = {q: i for i, q in enumerate(sorted(df.question_id.unique()))}
-    df = df[df.question_id.map(q_order) % n_shards == shard].sort_values("question_id").reset_index(drop=True)
-    model, proc = load_base(MODEL, 0)
-    adapters = [p for p in glob.glob("/kaggle/input/**/adapter_config.json", recursive=True) if CONFIG["adapter_hint"] in p]
-    assert adapters, "adapter not found"
-    model = PeftModel.from_pretrained(model, os.path.dirname(adapters[0])); model.eval()
-    print(f"[infer shard {shard}] {len(df)} rows | adapter {adapters[0]} | loaded in {time.time() - t0:.0f}s", flush=True)
-    transcribe(model, proc, df, f"{DATA}/images/{split}", f"{WORK}/reader_{split}_shard{shard}.csv", bs=CONFIG["batch_infer"])
-    print(f"[infer shard {shard}] done in {(time.time() - t0) / 60:.0f} min", flush=True)
+# ----------------------------------------------------------------------------- transcription with vLLM (+ LoRA)
+def vllm_transcribe(model_dir, jobs_rows, adapters, split, img_dir, out_prefix):
+    """jobs_rows: {job: DataFrame}; adapters: {job: adapter_dir or None}. Writes {out_prefix}_{job}.csv. Returns True on success."""
+    from vllm import LLM, SamplingParams
+    from vllm.lora.request import LoRARequest
+    from transformers import AutoProcessor
+    use_lora = any(v for v in adapters.values())
+    kw = dict(model=model_dir, dtype="half", tensor_parallel_size=2, seed=CONFIG["seed"], max_model_len=3072, max_num_seqs=24, gpu_memory_utilization=0.90,
+              enforce_eager=False, limit_mm_per_prompt={"image": 1, "video": 0}, mm_processor_kwargs={"min_pixels": MIN_PIXELS, "max_pixels": CONFIG["max_pixels"]},
+              disable_custom_all_reduce=True, max_logprobs=8)
+    if use_lora:
+        kw.update(enable_lora=True, max_lora_rank=CONFIG["r"], max_loras=max(1, len([a for a in adapters.values() if a])))
+    t = time.time(); llm = LLM(**kw); print(f"vLLM reader engine up in {time.time() - t:.0f}s (lora={use_lora})", flush=True)
+    proc = AutoProcessor.from_pretrained(model_dir)
+    tok = proc.tokenizer
+    yes_ids = {t for t in (tok.convert_tokens_to_ids("YES"), tok.convert_tokens_to_ids("ĠYES")) if isinstance(t, int)}
+    no_ids = {t for t in (tok.convert_tokens_to_ids("NO"), tok.convert_tokens_to_ids("ĠNO")) if isinstance(t, int)}
+    sp = SamplingParams(temperature=0.0, max_tokens=CONFIG["max_new"], repetition_penalty=1.05, logprobs=8, seed=CONFIG["seed"])
+    for li, (job, rows) in enumerate(jobs_rows.items(), start=1):
+        reqs = [{"prompt": proc.apply_chat_template(user_msg(r), tokenize=False, add_generation_prompt=True),
+                 "multi_modal_data": {"image": load_image(f"{img_dir}/{r.image_file}", CONFIG["max_pixels"])}} for r in rows.itertuples()]
+        lr = LoRARequest(job, li, adapters[job]) if adapters.get(job) else None
+        t1 = time.time(); outs = []
+        for c in range(0, len(reqs), 96):
+            outs += llm.generate(reqs[c:c + 96], sp, lora_request=lr, use_tqdm=False)
+            print(f"  [{job}] {min(c + 96, len(reqs))}/{len(reqs)} {(time.time() - t1) / max(min(c + 96, len(reqs)), 1):.2f} s/img", flush=True)
+        recs = []
+        for r, o in zip(rows.itertuples(), outs):
+            d = o.outputs[0].text; fin, flag = parse_reader(d); p = float("nan")
+            # P(YES) at the token right after "MATCH |"
+            ids = list(o.outputs[0].token_ids); lps = o.outputs[0].logprobs or []
+            for ti in range(len(ids)):
+                if ids[ti] in yes_ids or ids[ti] in no_ids:
+                    prev = tok.decode(ids[max(0, ti - 4):ti])
+                    if "MATCH" in prev and lps and ti < len(lps) and lps[ti]:
+                        lp = lps[ti]; ly = [lp[t].logprob for t in yes_ids if t in lp]; ln = [lp[t].logprob for t in no_ids if t in lp]
+                        y_ = np.logaddexp.reduce(ly) if ly else -30.0; n_ = np.logaddexp.reduce(ln) if ln else -30.0
+                        p = float(1 / (1 + np.exp(n_ - y_))); break
+            recs.append(dict(trace_id=r.trace_id, text=d, final=fin, match_flag=flag, p_match=p, n_lines=len(re.findall(r"L\d+\s*\|", d)),
+                             cut=int(o.outputs[0].finish_reason == "length")))
+        pd.DataFrame(recs).to_csv(f"{out_prefix}_{job}.csv", index=False)
+        print(f"[{job}] transcribed {len(recs)} rows in {(time.time() - t1) / 60:.1f} min", flush=True)
+    return True
+
+
+def oof_report(job, df, train):
+    d = df.merge(train[["trace_id", "transcription_steps", "final_answer_correct", "correct_answer"]], on="trace_id")
+    d["cer"] = [cer(t, g) for t, g in zip(d.text, d.transcription_steps)]
+    fac = d.final_answer_correct.astype(str).str.lower().isin(["true", "1"]).values
+    sym = np.array([answers_match(f, k) for f, k in zip(d.final.fillna(""), d.correct_answer)])
+    pm = d.p_match.fillna(0.5).values
+    rep = dict(job=job, n=len(d), cer_mean=float(d.cer.mean()), cer_median=float(d.cer.median()), flag_acc=float(((d.match_flag == "YES") == fac).mean()),
+               pmatch_acc=float(((pm > 0.5) == fac).mean()), sym_exact_acc=float(((sym == 2) == fac).mean()), sym_any_acc=float(((sym >= 1) == fac).mean()),
+               cut=float(d.cut.mean()), p_match_nan=float(d.p_match.isna().mean()))
+    json.dump(rep, open(f"{WORK}/reader_oof_{job}_report.json", "w"), indent=1); print(f"[{job}] OOF report", json.dumps(rep), flush=True)
 
 
 def main():
     role = os.environ.get("READER_ROLE")
     if role == "train":
         return train_worker(os.environ["READER_JOB"])
-    if role == "infer":
-        return infer_worker(int(os.environ["READER_SHARD"]), int(os.environ["READER_NSHARDS"]))
-    # orchestrator: install deps once, spawn one worker per GPU, stream their logs
     pip("bitsandbytes>=0.45", "peft>=0.14", "accelerate")
-    n_gpu = len(subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.strip().splitlines())
-    jobs = CONFIG["jobs"] if CONFIG["task"] == "train" else [str(i) for i in range(n_gpu)]
-    procs = []
-    for gi, job in enumerate(jobs[:n_gpu]):
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gi), READER_ROLE=CONFIG["task"], READER_JOB=job, READER_SHARD=job, READER_NSHARDS=str(min(len(jobs), n_gpu)))
-        log = open(f"{WORK}/worker_{job}.log", "w")
-        procs.append((job, subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env, stdout=log, stderr=subprocess.STDOUT)))
-        print("spawned", job, "on GPU", gi, flush=True); time.sleep(90 if gi == 0 else 0)  # stagger: let the first finish loading (RAM)
-    while any(p.poll() is None for _, p in procs):
-        time.sleep(60)
-        for job, _ in procs:
+    DATA = find_data_dir(); train = pd.read_csv(f"{DATA}/train.csv"); train["rfold"] = rfold_split(train)
+    MODEL = find_model_dir(model_type="qwen3_vl")
+    if CONFIG["task"] == "train":
+        n_gpu = len(gpu_info()); jobs = CONFIG["jobs"][:n_gpu]
+        procs = {}
+        def spawn(job, gi):
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gi), READER_ROLE="train", READER_JOB=job)
+            log = open(f"{WORK}/worker_{job}.log", "a")
+            return subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env, stdout=log, stderr=subprocess.STDOUT)
+        for gi, job in enumerate(jobs):
+            procs[job] = (gi, spawn(job, gi), 0); print("spawned", job, "on GPU", gi, flush=True); time.sleep(120 if gi == 0 else 0)
+        last_size = {j: (0, time.time()) for j in jobs}
+        while any(p.poll() is None for _, p, _ in procs.values()):
+            time.sleep(60)
+            for job, (gi, p, restarts) in list(procs.items()):
+                try:
+                    size = os.path.getsize(f"{WORK}/worker_{job}.log")
+                    lines = open(f"{WORK}/worker_{job}.log", encoding="utf-8", errors="replace").read().splitlines()
+                    if lines: print(f"<{job}> {lines[-1][:200]}", flush=True)
+                except Exception:
+                    size = 0
+                if size != last_size[job][0]:
+                    last_size[job] = (size, time.time())
+                elif p.poll() is None and time.time() - last_size[job][1] > CONFIG["stall_minutes"] * 60 and restarts < 3:
+                    print(f"!! {job} stalled for {CONFIG['stall_minutes']} min: killing pid {p.pid} and resuming from its checkpoint", flush=True)
+                    p.kill(); time.sleep(20); procs[job] = (gi, spawn(job, gi), restarts + 1); last_size[job] = (0, time.time())
+        for job, (gi, p, restarts) in procs.items():
+            print(job, "exit code", p.returncode, "restarts", restarts, flush=True)
+        # held-out transcription with vLLM + LoRA
+        jobs_rows = {j: train[train.rfold == int(j[-1])] for j in jobs if j != "star"}
+        adapters = {j: f"{WORK}/adapter_{j}" for j in jobs_rows}
+        if jobs_rows:
+            ok = False
             try:
-                lines = open(f"{WORK}/worker_{job}.log", encoding="utf-8", errors="replace").read().splitlines()
-                if lines: print(f"<{job}> {lines[-1][:220]}", flush=True)
-            except Exception:
-                pass
-    for job, p in procs:
-        print(job, "exit code", p.returncode, flush=True)
-    if CONFIG["task"] == "infer":
-        parts = [pd.read_csv(p) for p in sorted(glob.glob(f"{WORK}/reader_{CONFIG['infer_split']}_shard*.csv"))]
-        pd.concat(parts).drop_duplicates("trace_id").to_csv(f"{WORK}/reader_{CONFIG['infer_split']}.csv", index=False)
-        print("merged", sum(len(p) for p in parts), "rows", flush=True)
+                ensure_vllm(); ok = vllm_transcribe(MODEL, jobs_rows, adapters, "train", f"{DATA}/images/train", f"{WORK}/reader_oof")
+            except Exception as e:
+                print("vLLM+LoRA transcription failed:", repr(e)[:1200], flush=True)
+            if ok:
+                for j, rows in jobs_rows.items():
+                    oof_report(j, pd.read_csv(f"{WORK}/reader_oof_{j}.csv"), train)
+        # sanity for star: nothing to transcribe here (test inference runs in the "infer" task)
+    else:
+        ensure_vllm()
+        split = CONFIG["infer_split"]; df = pd.read_csv(f"{DATA}/{split}.csv")
+        adapters = [p for p in glob.glob("/kaggle/input/**/adapter_config.json", recursive=True) if CONFIG["adapter_hint"] in p]
+        assert adapters, "adapter not found"
+        vllm_transcribe(MODEL, {"star": df}, {"star": os.path.dirname(adapters[0])}, split, f"{DATA}/images/{split}", f"{WORK}/reader_{split}")
+        os.replace(f"{WORK}/reader_{split}_star.csv", f"{WORK}/reader_{split}.csv")
+        if split == "train":
+            oof_report("star", pd.read_csv(f"{WORK}/reader_{split}.csv"), train)
+        print("wrote", f"{WORK}/reader_{split}.csv", flush=True)
 
 
 if __name__ == "__main__":
