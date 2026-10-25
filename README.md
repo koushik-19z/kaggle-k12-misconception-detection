@@ -39,6 +39,14 @@ Everything above 0.64 has to come from reading the handwriting and diagnosing wr
 - Smoke 2: Qwen3.5-9B thinking never finishes within 1,400 tokens (100% truncated) -> reasoning mode needs budget forcing.
 - Reader smoke (Qwen3-VL-8B nf4, HF): zero-shot CER 0.35 but MATCH flag already 0.88 accurate; QLoRA trains at 5.2 s/sample, 9.6 GB, no NaN.
 
+## Submissions so far
+| file | content | nested OOF | public LB |
+|---|---|---|---|
+| `submissions/sub01_prior.csv` | smoothed question->topic prior (`src/submission_prior.py`) | 0.522 | 0.53249 |
+| `submissions/sub02_public_stack.csv` | CPU stack: public-baseline probs + prior + (question, OCR-answer) memory + TF-IDF on the public OCR + symbolic answer gate (`analysis/public_stack.py` -> `src/stack.py`) | 0.595 | see Kaggle |
+
+The week-by-week GPU plan to get from here towards 0.80 is in `docs/NEXT_WEEK.md`.
+
 ## Layout
 ```
 src/            common.py (metric, folds, priors)  answers.py (matcher)  prompts.py  vllm_utils.py  stack.py  tfidf_member.py  prepare.py

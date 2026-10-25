@@ -18,7 +18,7 @@ except Exception:
 
 
 def sh(*args, check=True):
-    r = subprocess.run(["kaggle", *args], capture_output=True, text=True)
+    r = subprocess.run(["kaggle", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (r.stdout or "") + (r.stderr or "")
     out = "\n".join(l for l in out.splitlines() if "outdated `kaggle` version" not in l)
     if check and r.returncode != 0:
