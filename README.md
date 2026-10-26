@@ -59,6 +59,33 @@ first image (`outputs/reader_infer` log), so a 10-minute run transcribes nothing
 
 CPU-only / short-run ceiling with the public zero-shot OCR is therefore ~0.62 public. The plateau is OCR quality on wrong-answer rows. The week-by-week GPU plan to get towards 0.80 is in `docs/NEXT_WEEK.md`.
 
+## DGX Spark route (2026-10-26): end-to-end Qwen3-VL-8B diagnoser (`dgx/`)
+Local NVIDIA GB10 (128 GB unified, bf16) instead of Kaggle T4s.
+- `dgx/train_vlm.py`: bf16 LoRA (r=32, all LM linear layers) on Qwen3-VL-8B-Instruct. Input = student photo (+ question diagram), question,
+  key, grade/topic, and the codes other students got on the same question (leave-one-out for train rows). Target = gold transcription +
+  `MATCH | YES/NO` + `ERROR | step: expert explanation` + `ROOT |`; LM loss on the target plus a 76-way head (CE, label smoothing 0.05) on the
+  hidden state of the final `ROOT |` token. 2 epochs, ~2.9 s/sample.
+- GB10 fix: Qwen3-VL's patch-embed Conv3d (stride == kernel) takes ~5 s/image through cuDNN on sm_121; `fast_patch_embed` replaces it with the
+  identical matmul -> 7x faster training.
+- Inference: `merge_lora.py` -> `gen_vllm.py` (vLLM 0.27 greedy generation up to `ROOT |`, 3,498 test rows in 47 min) -> `infer_vlm.py --gen_csv`
+  (HF prefill, head on the last token).
+- `blend_vlm.py`: `w*log P_vlm + (1-w)*log softmax(stack) + g*MATCH*[NONE]`, w/g fitted on the 300 fold-0 held-out rows.
+
+| run | held-out fold 0 (300 rows) MAP@3 |
+|---|---|
+| sub03 stack (nested OOF) | 0.6233 |
+| VLM head alone | 0.5650 (answer-correct rows 0.814, wrong rows 0.437) |
+| blend w=0.25, g=0.25 | 0.6522 |
+| + TF-IDF kNN of generated ERROR text vs gold explanations | 0.6517 (no gain, dropped) |
+
+| submission | content | public LB |
+|---|---|---|
+| `submissions/sub04_vlm_full_blend.csv` | sub03 stack + 0.25 x VLM (full-data run) + 0.25 MATCH gate | 0.65700 (rank 75/259) |
+
+Finding: the fine-tuned 8B reads most workings well (generated MATCH 87% accurate) but its diagnosis on wrong-answer rows is weak
+and over-confident (top-1 52%, mean max prob 0.78); 1,500 labels are not enough for the 75-way diagnosis. The leaders (0.83) are most likely
+using many more training diagnoses (e.g. frontier-model pseudo-labels on the 50k unlabelled workings, which the rules allow).
+
 ## Layout
 ```
 src/            common.py (metric, folds, priors)  answers.py (matcher)  prompts.py  vllm_utils.py  stack.py  tfidf_member.py  prepare.py

@@ -140,7 +140,7 @@ def main():
                 if len(idx) >= 2: out[idx] = (1 - lam) * s[idx] + lam * s[idx].mean(0, keepdims=True)
             return out
     # ---- nested evaluation
-    nested = np.zeros(len(tr)); per_fold = []
+    nested = np.zeros(len(tr)); per_fold = []; S_nested = np.zeros((len(tr), len(classes)))
     for k in range(5):
         m = fold != k
         (w, b0, beta), fit_sc = fit_blend([L[m] for L in L_tr], g_tr[m], y_idx[m], none_i, rng)
@@ -154,6 +154,7 @@ def main():
             if gi.any():
                 print(f"  fold {k}: grouped held-out rows {gi.sum()} | MAP@3 unpooled {map3_from_scores(s[gi], y_idx[~m][gi]):.4f} -> pooled(lam={lam}) {map3_from_scores(pool(s, grp_tr[~m], lam)[gi], y_idx[~m][gi]):.4f}")
             s = pool(s, grp_tr[~m], lam); pool_lam += lam / 5
+        S_nested[~m] = s
         top = np.argsort(-s, axis=1)[:, :3]; hit = top == y_idx[~m][:, None]
         nested[~m] = np.where(hit.any(1), 1.0 / (hit.argmax(1) + 1), 0.0)
         per_fold.append(dict(fold=k, fit=round(fit_sc, 4), held=round(float(nested[~m].mean()), 4), w=dict(zip(names, np.round(w, 3))), b0=round(float(b0), 3), beta=round(float(beta), 3)))
@@ -182,6 +183,7 @@ def main():
             mid = (lo + hi) / 2; share = float((np.argmax(s_te + np.eye(len(classes))[none_i] * mid, 1) == none_i).mean())
             lo, hi = (mid, hi) if share < oof_none else (lo, mid)
         s_te = s_te + np.eye(len(classes))[none_i] * mid; print(f"NONE share matched to OOF with shift {mid:+.3f}")
+    np.save(out / "scores_nested_oof.npy", S_nested); np.save(out / "scores_test.npy", s_te)
     top = np.argsort(-s_te, axis=1)[:, :3]
     sub = pd.DataFrame({"trace_id": te.trace_id, "root_code": [" ".join(classes[j] for j in row) for row in top]})
     assert len(sub) == len(te) and sub.trace_id.is_unique and sub.root_code.str.split().map(len).eq(3).all()
