@@ -121,6 +121,7 @@ PY
 fi
 
 log "ALL DONE. Reports: results/reader_report.json, results/*_report.json, submissions/dgx_*/stack_report.json"
+python dgx/pick_final.py --data "$DATA" 2>&1 | tee -a logs/run_all.log      # -> submissions/FINAL_submission.csv (manual upload)
 for S in submissions/dgx_*/submission.csv; do
   case "$S" in *.prev*) continue;; esac
   [ -f "$S" ] && echo "  submit: KAGGLE_API_TOKEN=... python tools/submit.py $S \"$(dirname $S | xargs basename)\""
