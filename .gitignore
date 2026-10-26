@@ -18,3 +18,12 @@ __pycache__/
 *.token
 .env
 kaggle.json
+# DGX pipeline run directories (derived from competition data: transcripts, probabilities, adapters) — never commit
+results/
+members/
+members_sets/
+adapters/
+logs/
+submissions/dgx_*/
+data/hf_stage/
+data/kaggle_stage/

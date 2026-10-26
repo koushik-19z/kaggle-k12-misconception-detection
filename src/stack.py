@@ -74,8 +74,9 @@ def gate_features(df, prior_pnone, reader=None):
         lvl = np.array([answers_match(f, k) for f, k in zip(rd["final"].fillna(""), df.correct_answer)])
         F["sym2"] = (lvl == 2).astype(float); F["sym1"] = (lvl == 1).astype(float)
         F["p_match"] = rd["p_match"].fillna(0.5).values.astype(float)
-        if "head_pnone" in rd:
-            F["head_pnone"] = rd["head_pnone"].fillna(F.prior_pnone).values.astype(float)
+        if "head_pnone" in rd:                                  # same column set for train and test, whatever is missing
+            h = rd["head_pnone"].values.astype(float)          # positional fill: rd is indexed by trace_id, F by row number
+            F["head_pnone"] = np.where(np.isnan(h), F.prior_pnone.values, h)
         for c in [c for c in rd.columns if c.startswith("gf_")]:
             F[c] = rd[c].fillna(0).values.astype(float)
     return F

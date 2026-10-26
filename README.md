@@ -17,6 +17,14 @@ and the host reproduces top-10 solutions by inference only. All compute is Kaggl
 `P(NONE | final answer correct) = 0.942`, `P(NONE | wrong) = 0.019`: deciding NONE is almost entirely an answer check.
 Everything above 0.64 has to come from reading the handwriting and diagnosing wrong-answer rows.
 
+## DGX route (v3, 2026-10-26) — `dgx/`
+One command (`bash dgx/run_all.sh`) or one notebook (`dgx/pipeline.ipynb`) for a DGX / any bf16 GPU with >= 80 GB: bf16 LoRA reader
+(3 OOF folds + full) with vLLM transcription, reader head, (question, answer) memory, TF-IDF, a Qwen3-8B LoRA diagnoser trained on gold +
+machine transcripts, nested-OOF stack -> `submissions/dgx_A0|A/`. Optional paid teacher stage (Claude via the Batches API on
+unlabelled/train rows only, never test; fold-aware so OOF stays honest) -> `submissions/dgx_B/`. Smoke-tested end to end on CPU with
+tiny random models and synthetic data; not yet run on the real data. How to run: `dgx/README.md`; strategy, gates and the 5-per-day
+submission ladder: `docs/PLAN_DGX.md`.
+
 ## Pipeline
 1. **Reader** (`kernels/reader_train`): Qwen3-VL-8B-Instruct, QLoRA (nf4 language model, fp16 vision tower, plain HF + PEFT, fp16 autocast),
    trained on the 1,500 gold line transcriptions to emit `L# | ...` lines + `FINAL | <student answer>` + `MATCH | YES/NO`.
