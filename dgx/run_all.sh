@@ -27,6 +27,10 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   SMI=$!; trap 'kill $SMI 2>/dev/null || true' EXIT
 fi
 READER_ARGS=${READER_ARGS:-}; INFER_ARGS=${INFER_ARGS:-}; DIAG_ARGS=${DIAG_ARGS:-}
+# infer_text LOG args... : vLLM transcription; if it fails (exit != 0) retry with HF generation in a FRESH process (the CSV resumes)
+infer_text() { local LOG=$1; shift
+  $RUN python dgx/reader_infer.py "$@" --mode text --data "$DATA" $INFER_ARGS 2>&1 | tee "$LOG" && return 0
+  log "  vLLM transcription failed -> HF generate"; $RUN python dgx/reader_infer.py "$@" --mode text --data "$DATA" $INFER_ARGS --engine hf 2>&1 | tee -a "$LOG"; }
 # complete CSV SPLIT [RFOLD] [IDS_CSV]: exit 0 when every expected row of the split has a transcript in CSV
 complete() { python - "$DATA" "$@" <<'PY'
 import sys, pathlib, pandas as pd
@@ -48,13 +52,16 @@ log "env + data check"; python dgx/env_check.py | tee -a logs/run_all.log
 for K in 0 1 2; do
   J=rf$K
   [ -f adapters/$J/train_log.json ] || { log "reader train $J"; $RUN python dgx/reader_train.py --job $J --data "$DATA" --model "$READER" $READER_ARGS 2>&1 | tee logs/reader_$J.log; }
-  complete results/reader_oof_$J.csv train $K || { log "reader OOF transcription $J"; $RUN python dgx/reader_infer.py --adapter adapters/$J --split train --rfold $K --name oof_$J --mode text --data "$DATA" $INFER_ARGS 2>&1 | tee logs/infer_oof_$J.log; }
+  complete results/reader_oof_$J.csv train $K || { log "reader OOF transcription $J"; infer_text logs/infer_oof_$J.log --adapter adapters/$J --split train --rfold $K --name oof_$J; }
   [ -f results/head_oof_$J.npy ] || { log "reader OOF head $J"; $RUN python dgx/reader_infer.py --adapter adapters/$J --split train --rfold $K --name oof_$J --mode head --data "$DATA" $INFER_ARGS 2>&1 | tee -a logs/infer_oof_$J.log; }
 done
 # ---------------------------------------------------------------- 2. reader star (all 1,500 rows) -> test
 [ -f adapters/star/train_log.json ] || { log "reader train star"; $RUN python dgx/reader_train.py --job star --data "$DATA" --model "$READER" $READER_ARGS 2>&1 | tee logs/reader_star.log; }
-complete results/reader_test.csv test || { log "reader test transcription"; $RUN python dgx/reader_infer.py --adapter adapters/star --split test --name test --mode text --data "$DATA" $INFER_ARGS 2>&1 | tee logs/infer_test.log; }
-[ -f results/head_test.npy ] || { log "reader test head"; $RUN python dgx/reader_infer.py --adapter adapters/star --split test --name test --mode head --data "$DATA" $INFER_ARGS 2>&1 | tee -a logs/infer_test.log; }
+complete results/reader_test.csv test || { log "reader test transcription"; infer_text logs/infer_test.log --adapter adapters/star --split test --name test; }
+[ -f results/head_test.npy ] || { log "reader test head (star)"; $RUN python dgx/reader_infer.py --adapter adapters/star --split test --name test --mode head --data "$DATA" $INFER_ARGS 2>&1 | tee -a logs/infer_test.log; }
+for K in 0 1 2; do   # cheap prefill-only passes: test head from the same rf models as the OOF head (merge_reader averages them)
+  [ -f results/head_test_rf$K.npy ] || { log "reader test head (rf$K)"; $RUN python dgx/reader_infer.py --adapter adapters/rf$K --split test --name test_rf$K --mode head --data "$DATA" $INFER_ARGS 2>&1 | tee -a logs/infer_test.log; }
+done
 log "merge reader outputs"; python dgx/merge_reader.py --data "$DATA" 2>&1 | tee -a logs/run_all.log
 
 # ---------------------------------------------------------------- 3. CPU members + fine-tuned text diagnoser
@@ -71,13 +78,15 @@ stack_set() {  # stack_set NAME member-tags... : symlink the chosen members into
     if [ -f members/${T}_train.npy ] && [ -f members/${T}_test.npy ]; then HAVE+=("$T"); else log "  ($NAME: member $T not available, skipped)"; fi
   done
   local LIST; LIST=$(printf '%s\n' "${HAVE[@]}" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ *$//'); local OUT=submissions/dgx_$NAME
-  if [ -f $OUT/members.txt ] && [ "$(cat $OUT/members.txt)" = "$LIST" ] && [ -f $OUT/submission.csv ]; then log "stack $NAME up to date: $LIST"; return; fi
+  local SIG; SIG=$(for T in $LIST; do md5sum members/${T}_train.npy members/${T}_test.npy; done; md5sum results/reader_oof_all.csv results/reader_test_gate.csv)
+  SIG="$LIST | $(echo "$SIG" | md5sum | cut -c1-16)"     # members AND their contents: a rebuilt member re-runs the stack, a rewrite with equal bytes does not
+  if [ -f $OUT/members.txt ] && [ "$(cat $OUT/members.txt)" = "$SIG" ] && [ -f $OUT/submission.csv ]; then log "stack $NAME up to date: $LIST"; return; fi
   if [ -d $OUT ]; then local K=1; while [ -e $OUT.prev$K ]; do K=$((K + 1)); done; mv $OUT $OUT.prev$K; log "  archived old $OUT -> $OUT.prev$K"; fi
   rm -rf members_sets/$NAME; mkdir -p members_sets/$NAME $OUT
   for T in "${HAVE[@]}"; do ln -s "$PWD/members/${T}_train.npy" "$PWD/members/${T}_test.npy" members_sets/$NAME/; done
   log "stack $NAME: $LIST"
   python src/stack.py "$DATA" members_sets/$NAME $OUT --gate results/reader_oof_all.csv results/reader_test_gate.csv 2>&1 | tee logs/stack_$NAME.log
-  echo "$LIST" > $OUT/members.txt
+  echo "$SIG" > $OUT/members.txt
 }
 diag_tags() {  # every finished diagnoser member; $1 = "ps" to include the pseudo-label variants
   for f in members/diag_*_test.npy; do [ -e "$f" ] || continue; T=$(basename "$f" _test.npy)
@@ -89,7 +98,7 @@ stack_set A head qamem tfidf $(diag_tags)
 # ---------------------------------------------------------------- 5. optional teacher (paid API, train-side only) -> stack B
 if [ "$TEACHER" = 1 ]; then
   [ -f results/unlabelled_subset.csv ] || python dgx/teacher_label.py subset --per-question "$PER_Q" --data "$DATA"
-  complete results/reader_unlabelled.csv unlabelled "" results/unlabelled_subset.csv || { log "reader transcription of the unlabelled subset"; $RUN python dgx/reader_infer.py --adapter adapters/star --split unlabelled --ids results/unlabelled_subset.csv --name unlabelled --mode text --data "$DATA" $INFER_ARGS 2>&1 | tee logs/infer_unlabelled.log; }
+  complete results/reader_unlabelled.csv unlabelled "" results/unlabelled_subset.csv || { log "reader transcription of the unlabelled subset"; infer_text logs/infer_unlabelled.log --adapter adapters/star --split unlabelled --ids results/unlabelled_subset.csv --name unlabelled; }
   [ -f results/teacher_eval_report.json ] || { log "teacher eval ($TEACHER_N train rows)"; python dgx/teacher_label.py run --mode eval --n "$TEACHER_N" --model "$TEACHER_MODEL" --data "$DATA" --yes 2>&1 | tee logs/teacher_eval.log; }
   # pre-registered gate: the teacher must beat stack A on wrong-answer rows, otherwise its labels would only add noise
   if python - <<'PY'
@@ -113,5 +122,6 @@ fi
 
 log "ALL DONE. Reports: results/reader_report.json, results/*_report.json, submissions/dgx_*/stack_report.json"
 for S in submissions/dgx_*/submission.csv; do
+  case "$S" in *.prev*) continue;; esac
   [ -f "$S" ] && echo "  submit: KAGGLE_API_TOKEN=... python tools/submit.py $S \"$(dirname $S | xargs basename)\""
 done

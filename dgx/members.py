@@ -3,8 +3,9 @@
   python dgx/members.py --data data/competition_data --out results --members members [--pseudo results/teacher_label.csv]
 Members (76 columns, class order = sorted taxonomy ids + NONE, OOF on the shared 5 folds):
   qamem   : (question, student's final answer) memory. Entries: train rows of the other folds, keyed by the gold final answer AND by the
-            reader's final answer. Queries use the reader's final answer (what test has). Test = average of the 5 fold memories
-            (same coverage and strength as the OOF signal).
+            reader's final answer. Queries use the reader's final answer (what test has). Each test row queries ONE fold memory
+            (round-robin within its question), so test coverage and pseudo-entry density equal the OOF rows' (averaging the 5 memories
+            would give test the union: higher coverage than the stack weights were fitted on).
   qamem_ps: the same + teacher-labelled unlabelled rows (soft labels, weight --ps-weight), fold-aware: the fold-k memory only holds pseudo
             rows with efold == k (their teacher never saw fold k's labels).
   tfidf   : TF-IDF word+char LR on question context + transcript (src/tfidf_member.py), trained on gold + machine copies, scored on machine text.
@@ -74,6 +75,7 @@ def main():
     k_mach = [ans_key(f) for f in ro["final"]]
     k_test = [ans_key(f) for f in rt["final"]]
     onehot = np.eye(K, dtype=np.float32)
+    te_fold = te.groupby("question_id").cumcount().values % 5       # test row -> the one fold memory it queries
     oof_q, _ = oof_priors(tr, folds, classes, 8, 16); P_te_q, _ = Priors(classes, 8, 16).fit(tr).predict(te)
 
     def train_entries(idx):
@@ -101,7 +103,8 @@ def main():
             ents = list(train_entries(trn)) + (ps_entries[k] if use_ps else [])
             mem = build_memory(ents)
             A_tr[va] = query(mem, q_tr[va], [k_mach[i] for i in va], K)
-            A_te += query(mem, q_te, k_test, K) / len(folds)
+            ti = np.where(te_fold == k)[0]
+            A_te[ti] = query(mem, q_te[ti], [k_test[i] for i in ti], K)
         cov = A_tr.sum(1) > 0
         report[tag] = dict(oof_coverage=float(cov.mean()), test_coverage=float((A_te.sum(1) > 0).mean()),
                            top1_on_covered=float((A_tr[cov].argmax(1) == y_idx[cov]).mean()) if cov.any() else None,

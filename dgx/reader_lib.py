@@ -69,17 +69,29 @@ def parse_reader(d: str) -> tuple[str, str]:
     return fin, (mm.group(1) if mm else "")
 
 
+def snap_size(w, h, max_pixels, min_pixels=MIN_PIXELS, factor=32):
+    """Qwen-VL smart_resize: sides are multiples of factor (Qwen3-VL: patch 16 x merge 2) with min_pixels <= w*h <= max_pixels."""
+    hb, wb = max(factor, round(h / factor) * factor), max(factor, round(w / factor) * factor)
+    if hb * wb > max_pixels:
+        beta = math.sqrt(h * w / max_pixels)
+        hb, wb = max(factor, math.floor(h / beta / factor) * factor), max(factor, math.floor(w / beta / factor) * factor)
+    elif hb * wb < min_pixels:
+        beta = math.sqrt(min_pixels / (h * w))
+        hb, wb = math.ceil(h * beta / factor) * factor, math.ceil(w * beta / factor) * factor
+    return wb, hb
+
+
 def load_image(path, max_pixels):
+    """EXIF-corrected RGB image already at its final model resolution, so every consumer (HF training / head / generate and vLLM,
+    whose processor defaults differ) sees identical pixels: the processors' own smart_resize is then a no-op."""
     from PIL import Image, ImageOps
     im = Image.open(path)
     s = math.sqrt(max_pixels / (im.width * im.height))
     if s < 1:
         im.draft("RGB", (int(im.width * s), int(im.height * s)))
     im = ImageOps.exif_transpose(im).convert("RGB")
-    s = math.sqrt(max_pixels / (im.width * im.height))
-    if s < 1:
-        im = im.resize((max(32, int(im.width * s)), max(32, int(im.height * s))), Image.BICUBIC)
-    return im
+    size = snap_size(im.width, im.height, max_pixels)
+    return im if im.size == size else im.resize(size, Image.BICUBIC)
 
 
 def user_msg(r):
@@ -219,7 +231,7 @@ def vllm_transcribe(model_dir, adapter_dir, lora_rank, rows, img_dir, out_csv, m
     todo = rows[~rows.trace_id.isin(set(done))]
     print(f"[vllm] cached {len(done)} | todo {len(todo)}", flush=True)
     if len(todo):
-        # images arrive already resized by load_image() (<= max_pixels, same as in training), so no processor pixel kwargs are needed
+        # images arrive at their final resolution from load_image() (snap_size), so vLLM's default processor bounds leave them untouched
         kw = dict(model=model_dir, dtype="bfloat16", tensor_parallel_size=tp, seed=seed, max_model_len=4096, max_num_seqs=max_num_seqs,
                   gpu_memory_utilization=gpu_mem, limit_mm_per_prompt={"image": 1, "video": 0}, max_logprobs=8)
         if adapter_dir:

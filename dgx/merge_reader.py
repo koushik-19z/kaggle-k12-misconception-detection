@@ -1,7 +1,8 @@
 """Merge reader outputs into the files the stack and the diagnosers read; print the reader report.
 
   python dgx/merge_reader.py --data data/competition_data --out results --members members
-Inputs : results/reader_oof_rf{0,1,2}.csv, results/head_oof_rf{0,1,2}.npy (+ _ids.csv), results/reader_test.csv, results/head_test.npy (+ _ids.csv)
+Inputs : results/reader_oof_rf{0,1,2}.csv, results/head_oof_rf{0,1,2}.npy (+ _ids.csv), results/reader_test.csv,
+         results/head_test_rf{0,1,2}.npy (preferred) or results/head_test.npy (+ _ids.csv)
 Outputs: results/reader_oof_all.csv and results/reader_test_gate.csv (train / test order, + head_pnone column for the gate),
          members/head_train.npy + members/head_test.npy (softmax probs, 76 columns), results/reader_report.json
 """
@@ -69,7 +70,13 @@ def main():
         np.save(mem / "head_train.npy", P)
         rep["head_oof_map3"] = map3(train.root_code, top3_from_proba(P, classes))
         rep["head_oof_coverage"] = float(np.mean([t in heads for t in train.trace_id]))
-    ht = load_head(out, "test")
+    # test head: the average of the rf0/rf1/rf2 heads when all three exist (the same 1,000-row models that produced the OOF head, so
+    # the stack's head weight and the gate's head_pnone coefficient transfer); otherwise the star adapter's head
+    hrf = [load_head(out, f"test_rf{k}") for k in range(3)]
+    if all(hrf):
+        ht = {t: np.mean([h[t] for h in hrf], axis=0) for t in hrf[0] if all(t in h for h in hrf)}; rep["test_head_source"] = "rf_average"
+    else:
+        ht = load_head(out, "test"); rep["test_head_source"] = "star"
     if ht:
         np.save(mem / "head_test.npy", np.stack([ht.get(t, np.full(K, 1.0 / K)) for t in test.trace_id]).astype(np.float32))
         rep["head_test_coverage"] = float(np.mean([t in ht for t in test.trace_id]))

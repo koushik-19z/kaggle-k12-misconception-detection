@@ -65,7 +65,7 @@ def main():
     ap.add_argument("--pseudo-epochs", type=int, default=1)
     ap.add_argument("--pseudo-max", type=int, default=0)
     ap.add_argument("--smoke", type=int, default=0)
-    ap.add_argument("--no-machine", action="store_true", help="train on gold transcripts only")
+    ap.add_argument("--no-machine", action="store_true", help="train on gold transcripts only (OOF is still scored on machine text)")
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
     import torch
@@ -80,11 +80,15 @@ def main():
     folds = make_folds(train, 5, 42); fold = np.zeros(len(train), int)
     for k, (_, va) in enumerate(folds):
         fold[va] = k
+    # machine transcripts: rows the reader processed (n_lines is always set; an empty transcript stays as "" instead of being dropped)
     machine = None
-    if (out / "reader_oof_all.csv").exists() and not a.no_machine:
-        machine = pd.read_csv(out / "reader_oof_all.csv").dropna(subset=["text"]).set_index("trace_id")
-        print(f"machine transcripts: {len(machine)}", flush=True)
+    if (out / "reader_oof_all.csv").exists():
+        machine = pd.read_csv(out / "reader_oof_all.csv").dropna(subset=["n_lines"]).set_index("trace_id")
+        machine["text"] = machine["text"].fillna("")
+        print(f"machine transcripts: {len(machine)} of {len(train)} train rows", flush=True)
     reader_test = pd.read_csv(out / "reader_test.csv").set_index("trace_id") if (out / "reader_test.csv").exists() else None
+    if reader_test is not None:
+        reader_test["text"] = reader_test["text"].fillna("")
 
     def cands_for(df_fit, rows):
         pr = Priors(classes, 8, 16).fit(df_fit); PQ, _ = pr.predict(rows); res = []
@@ -96,16 +100,28 @@ def main():
             res.append(c[:14])
         return res
 
+    def cands_train(rows, n_inner=5):
+        """Candidates for training rows built without the row itself (inner folds), as they are for OOF and test rows: otherwise the
+        true code is always in a training row's list (often as the appended tail) but only ~92% of the time at inference."""
+        from sklearn.model_selection import KFold
+        res = [None] * len(rows)
+        for itr, iva in KFold(min(n_inner, len(rows)), shuffle=True, random_state=0).split(np.arange(len(rows))):
+            for j, c in zip(iva, cands_for(rows.iloc[itr], rows.iloc[iva])):
+                res[j] = c
+        return res
+
+    n_fallback = [0]
+
     def text_of(r, src, cands):
-        """src: 'gold' | 'machine' | 'test' -> model input for row r."""
+        """src: 'gold' | 'machine' | 'test' -> model input for row r. Machine/test rows the reader missed get an empty working (never
+        the gold transcript: OOF must look like test)."""
         if src == "gold":
             return build_text(r, r.transcription_steps, match_level(r.transcription_steps, r.correct_answer), cands, tax_names)
         tab = machine if src == "machine" else reader_test
         if tab is not None and r.trace_id in tab.index:
             m = tab.loc[r.trace_id]
             return build_text(r, m["text"], match_level(m["text"], r.correct_answer, m.get("final")), cands, tax_names)
-        if src == "machine":
-            return text_of(r, "gold", cands)
+        n_fallback[0] += src == "machine"
         return build_text(r, "", 0, cands, tax_names)
 
     tok = AutoTokenizer.from_pretrained(a.model); tok.padding_side = "left"
@@ -212,11 +228,11 @@ def main():
     for k in a.folds:
         fit_rows, va_rows = train[fold != k], train[fold == k]
         if a.smoke: fit_rows, va_rows = fit_rows.head(a.smoke), va_rows.head(8)
-        cands_fit = cands_for(fit_rows, fit_rows)
+        cands_fit = cands_train(fit_rows)
         ex = []
         for r, c in zip(fit_rows.itertuples(), cands_fit):
             ex.append((text_of(r, "gold", c), c2i[r.root_code]))
-            if machine is not None and r.trace_id in machine.index:
+            if machine is not None and r.trace_id in machine.index and not a.no_machine:
                 ex.append((text_of(r, "machine", c), c2i[r.root_code]))
         model = fit(new_model(stage0(k, fit_rows)), ex, a.epochs, f"{a.tag}_f{k}")
         cv = cands_for(fit_rows, va_rows)
@@ -235,18 +251,20 @@ def main():
         m &= oof.sum(1) > 0
     fac = train.final_answer_correct.astype(str).str.lower().isin(["true", "1"]).values
     t3 = top3_from_proba(oof, classes); y = train.root_code.values
-    rep = dict(tag=a.tag, model=a.model, folds=done, pseudo=a.pseudo, n=int(m.sum()),
+    mach_cov = float(np.mean([t in machine.index for t in train.trace_id])) if machine is not None else 0.0
+    rep = dict(tag=a.tag, model=a.model, folds=done, pseudo=a.pseudo, n=int(m.sum()), oof_machine_coverage=mach_cov, oof_empty_fallbacks=n_fallback[0],
                map3_gold=map3(y[m], top3_from_proba(oof_gold[m], classes)), map3_machine=map3(y[m], [t3[i] for i in np.where(m)[0]]),
                map3_machine_wrong_rows=map3(y[m & ~fac], [t3[i] for i in np.where(m & ~fac)[0]]) if (m & ~fac).any() else None,
                test_reader_coverage=float(np.mean([t in reader_test.index for t in test.trace_id])) if reader_test is not None else 0.0)
     print("[OOF]", json.dumps(rep), flush=True); json.dump(rep, open(out / f"{a.tag}_report.json", "w"), indent=1)
     np.save(out / f"{a.tag}_train_gold.npy", oof_gold)
-    if sorted(done) == [0, 1, 2, 3, 4] and not a.smoke:
+    if sorted(done) == [0, 1, 2, 3, 4] and not a.smoke and mach_cov >= 0.99:
         np.save(mem / f"{a.tag}_train.npy", oof); np.save(mem / f"{a.tag}_test.npy", P_te)
         print(f"[{a.tag}] members written: {mem}/{a.tag}_train.npy / _test.npy", flush=True)
     else:
         np.save(out / f"{a.tag}_train_partial.npy", oof); np.save(out / f"{a.tag}_test_partial.npy", P_te)
-        print(f"[{a.tag}] partial run (folds {done}): not written to members/", flush=True)
+        why = f"folds {done}" if sorted(done) != [0, 1, 2, 3, 4] or a.smoke else f"machine transcripts cover only {mach_cov:.1%} of train rows"
+        print(f"[{a.tag}] not written to members/ ({why}): OOF would not be test-like", flush=True)
 
 
 if __name__ == "__main__":

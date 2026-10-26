@@ -6,6 +6,7 @@
   python dgx/reader_infer.py --adapter adapters/star --split unlabelled --ids results/unlabelled_subset.csv --name unlabelled --mode text
 Writes results/reader_<name>.csv (trace_id, text, final, match_flag, p_match, n_lines, cut) and results/head_<name>.npy (+ _ids.csv).
 Run --mode text and --mode head as separate processes (vLLM does not hand its GPU memory back inside one process).
+A vLLM failure exits with code 3; re-run the same command with --engine hf (HF generation, ~10x slower, same output; the CSV resumes).
 """
 from __future__ import annotations
 
@@ -57,15 +58,17 @@ def main():
         H = head_logits(model, head, proc, rows, img_dir, device, dtype, meta["max_pixels"], bs=a.bs)
         np.save(out / f"head_{a.name}.npy", H); rows[["trace_id"]].to_csv(out / f"head_{a.name}_ids.csv", index=False)
     else:
-        csv = str(out / f"reader_{a.name}.csv"); ok = False
+        csv = str(out / f"reader_{a.name}.csv")
         if a.engine == "vllm" and device == "cuda":
             try:
                 vllm_transcribe(a.base_model or meta["model"], a.adapter, meta.get("r", 16), rows, img_dir, csv, meta["max_pixels"], max_new=a.max_new,
                                 max_num_seqs=a.max_num_seqs, gpu_mem=a.gpu_mem)
-                ok = True
-            except Exception as e:  # vLLM missing / LoRA mapping problem -> HF generation (slower, same output format)
-                print(f"[infer {a.name}] vLLM failed ({type(e).__name__}: {str(e)[:300]}) -> HF generate", flush=True)
-        if not ok:
+            except Exception as e:
+                # vLLM missing / LoRA mapping problem. Do NOT fall back in this process: vLLM (and its engine-core child) may still hold
+                # most of the GPU memory. Exit 3; run_all.sh / the notebook re-run with --engine hf in a fresh process (the CSV resumes).
+                print(f"[infer {a.name}] vLLM failed ({type(e).__name__}: {str(e)[:300]}) -> re-run with --engine hf", flush=True)
+                sys.exit(3)
+        else:
             model, _, proc, meta = load_adapter(a.adapter, device, dtype, a.base_model)
             hf_transcribe(model, proc, rows, img_dir, csv, device, dtype, meta["max_pixels"], bs=a.bs, max_new=a.max_new)
     print(f"[infer {a.name}] done in {(time.time() - t0) / 60:.1f} min", flush=True)

@@ -89,6 +89,10 @@ def from_kaggle(dst: pathlib.Path, user: str, per_q: int):
         src = (kdir / "pack_images_v2.py").read_text()
         (kdir / "pack_images_v2.py").write_text(re.sub(r"^PER_Q = \d+", f"PER_Q = {per_q}", src, flags=re.M))
         print(kaggle("kernels", "push", "-p", str(kdir)))
+        for _ in range(30):            # right after a push, status can still describe the previous version
+            st = kaggle("kernels", "status", ref).upper()
+            if any(k in st for k in ("QUEUED", "RUNNING", "ERROR")): break
+            time.sleep(20)
         while True:
             st = kaggle("kernels", "status", ref).upper()
             print(time.strftime("%H:%M:%S"), st.strip()[-80:], flush=True)

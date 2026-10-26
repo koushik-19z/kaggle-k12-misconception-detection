@@ -74,9 +74,8 @@ def gate_features(df, prior_pnone, reader=None):
         lvl = np.array([answers_match(f, k) for f, k in zip(rd["final"].fillna(""), df.correct_answer)])
         F["sym2"] = (lvl == 2).astype(float); F["sym1"] = (lvl == 1).astype(float)
         F["p_match"] = rd["p_match"].fillna(0.5).values.astype(float)
-        if "head_pnone" in rd:                                  # same column set for train and test, whatever is missing
-            h = rd["head_pnone"].values.astype(float)          # positional fill: rd is indexed by trace_id, F by row number
-            F["head_pnone"] = np.where(np.isnan(h), F.prior_pnone.values, h)
+        if "head_pnone" in rd:
+            F["head_pnone"] = rd["head_pnone"].values.astype(float)   # raw (NaN allowed): main() aligns it across train and test
         for c in [c for c in rd.columns if c.startswith("gf_")]:
             F[c] = rd[c].fillna(0).values.astype(float)
     return F
@@ -103,6 +102,14 @@ def main():
     L_tr = [to_logp(members[n][0]) for n in names]; L_te = [to_logp(members[n][1]) for n in names]
     # ---- gate: nested logistic regression -> logit p_none
     F_tr = gate_features(tr, oof_q[:, none_i], reader_tr); F_te = gate_features(te, P_te[:, none_i], reader_te)
+    for F_ in (F_tr, F_te):
+        if "head_pnone" not in F_:
+            F_["head_pnone"] = np.nan
+    if F_tr.head_pnone.isna().all() or F_te.head_pnone.isna().all():
+        F_tr = F_tr.drop(columns="head_pnone"); F_te = F_te.drop(columns="head_pnone")    # never fit on heads and predict on the prior
+    else:
+        for F_ in (F_tr, F_te):                                                        # positional fill of the odd missing row
+            F_["head_pnone"] = np.where(F_.head_pnone.isna(), F_.prior_pnone, F_.head_pnone)
     g_tr = np.zeros(len(tr)); use_gate = reader_tr is not None or oracle
     if oracle:
         g_tr = np.where(fac, 4.0, -4.0); g_te = np.zeros(len(te))

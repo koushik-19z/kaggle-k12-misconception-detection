@@ -15,7 +15,7 @@ Server-side refusal fallbacks are not accepted by the Batches API, so a refused 
 """
 from __future__ import annotations
 
-import argparse, base64, io, json, math, pathlib, sys, time
+import argparse, base64, hashlib, io, json, math, pathlib, sys, time
 import numpy as np, pandas as pd
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -123,6 +123,36 @@ def build_request(r, cid, ex, tax_names, sys_text, schema_, data_dir, img_split,
         "messages": [{"role": "user", "content": content}]}}
 
 
+def custom_id(mode, trace_id) -> str:
+    """Stable per row (not per position), so a changed selection never re-attaches old answers to other rows."""
+    return f"{mode}-" + hashlib.sha1(str(trace_id).encode()).hexdigest()[:32]
+
+
+def _ahash(path, n=16) -> np.ndarray:
+    from PIL import Image, ImageOps
+    g = np.asarray(ImageOps.exif_transpose(Image.open(path)).convert("L").resize((n, n), Image.BILINEAR), dtype=np.float32)
+    return (g > g.mean()).ravel()
+
+
+def test_duplicates(rows, test, data_dir, max_bits=8) -> set:
+    """Unlabelled rows whose photo is byte-identical or near-identical (average hash) to a test photo of the same question."""
+    root = pathlib.Path(data_dir) / "images"
+    tq = {q: d for q, d in test.groupby("question_id")}; dup = set(); cache = {}
+    for r in rows.itertuples():
+        d = tq.get(r.question_id)
+        if d is None:
+            continue
+        pu = root / "unlabelled" / r.image_file; mu = hashlib.md5(pu.read_bytes()).hexdigest(); hu = _ahash(pu)
+        for f in d.image_file:
+            if f not in cache:
+                pt = root / "test" / f
+                cache[f] = (hashlib.md5(pt.read_bytes()).hexdigest(), _ahash(pt)) if pt.exists() else (None, None)
+            mt, ht = cache[f]
+            if mt is not None and (mt == mu or (max_bits >= 0 and int((ht != hu).sum()) <= max_bits)):
+                dup.add(r.trace_id); break
+    return dup
+
+
 # ----------------------------------------------------------------------------- row selection
 def select_unlabelled(unl: pd.DataFrame, test: pd.DataFrame, per_q: int, seed=42) -> pd.DataFrame:
     """Up to per_q rows for every question that appears in test (identical copy in kernels/pack_images_v2/pack_images_v2.py)."""
@@ -160,13 +190,16 @@ def estimate(reqs, model, out_tokens=2500) -> dict:
     return dict(requests=len(reqs), system_tokens=int(sys_tok), images=n_img, usd_low=round(lo, 2), usd_high=round(hi, 2))
 
 
-def run_batches(client, reqs, state_path, poll=60, retry=()):
-    state = json.load(open(state_path)) if state_path.exists() else {"batches": []}
+def run_batches(client, reqs, ids, state_path, poll=60, retry=()):
+    """ids: custom_id -> [trace_id, efold] of the requests; stored in the state so every result keeps the efold it was generated under."""
+    state = json.load(open(state_path)) if state_path.exists() else {"batches": [], "ids": {}}
+    state.setdefault("ids", {})
     submitted = {c for b in state["batches"] for c in b["custom_ids"]} - set(retry)
     todo = [q for q in reqs if q["custom_id"] not in submitted]
     for part in chunk_requests(todo):
         b = client.messages.batches.create(requests=part)
         state["batches"].append({"id": b.id, "custom_ids": [q["custom_id"] for q in part]})
+        state["ids"].update({q["custom_id"]: ids[q["custom_id"]] for q in part})
         json.dump(state, open(state_path, "w"), indent=1)
         print(f"  submitted batch {b.id} ({len(part)} requests)", flush=True)
     while True:
@@ -179,9 +212,10 @@ def run_batches(client, reqs, state_path, poll=60, retry=()):
         time.sleep(poll)
 
 
-def collect(client, state) -> dict:
+def collect(client, state, classes) -> dict:
+    """Newest batch first: a retried row keeps its newest parsable answer (an older one only fills in when the newer is unusable)."""
     res = {}
-    for b in state["batches"]:
+    for b in reversed(state["batches"]):
         for r in client.messages.batches.results(b["id"]):
             rec = {"type": r.result.type}
             if r.result.type == "succeeded":
@@ -192,9 +226,9 @@ def collect(client, state) -> dict:
                                       cache_write=getattr(msg.usage, "cache_creation_input_tokens", 0) or 0))
             elif r.result.type == "errored":
                 rec.update(error=str(getattr(r.result, "error", ""))[:300])
-            if res.get(r.custom_id, {}).get("type") == "succeeded":
-                continue                    # a retried row keeps its successful answer
-            res[r.custom_id] = rec          # results arrive in any order: key by custom_id
+            old = res.get(r.custom_id)      # results arrive in any order: key by custom_id
+            if old is None or (parse(old, classes) is None and parse(rec, classes) is not None):
+                res[r.custom_id] = rec
     return res
 
 
@@ -266,6 +300,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="label: cap on rows (0 = whole subset)")
     ap.add_argument("--yes", action="store_true", help="actually submit (spends money)")
     ap.add_argument("--retry-failed", action="store_true", help="resubmit rows whose previous result was errored / expired / unparsable")
+    ap.add_argument("--dup-bits", type=int, default=8, help="label: max average-hash distance (of 256 bits) counted as a test duplicate; -1 = exact bytes only")
     a = ap.parse_args()
     out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True); tdir = out / "teacher"; tdir.mkdir(exist_ok=True)
     classes = load_classes(a.data)
@@ -302,16 +337,24 @@ def main():
         rows["efold"] = rows.trace_id.map(dict(zip(train.trace_id, train.fold))).values
     else:
         rows["efold"] = rows.groupby("question_id").cumcount().values % 5
+    if a.mode == "label":
+        dup = test_duplicates(rows, test, a.data, a.dup_bits)
+        if dup:
+            print(f"excluding {len(dup)} unlabelled rows whose photo duplicates a test photo (never send test content to an API)")
+            if len(dup) > 0.05 * len(rows):
+                print(f"WARNING: {len(dup) / len(rows):.0%} of the subset flagged - inspect a few pairs; --dup-bits {a.dup_bits} may be too loose")
+            rows = rows[~rows.trace_id.isin(dup)].reset_index(drop=True)
     by_q = {q: d for q, d in train.groupby("question_id")}
-    reqs, cid2tid = [], {}
-    for i, r in enumerate(rows.itertuples()):
+    reqs, ids = [], {}
+    for r in rows.itertuples():
         ex = by_q.get(r.question_id, train.iloc[:0])
         ex = ex[(ex.fold != r.efold) & (ex.trace_id != r.trace_id)]
-        cid = f"{a.mode}-{i:06d}"; cid2tid[cid] = r.trace_id
+        cid = custom_id(a.mode, r.trace_id); ids[cid] = [r.trace_id, int(r.efold)]
         reqs.append(build_request(r, cid, ex, tax_names, sys_text, schema_, a.data, split, a.model, a.effort, a.max_tokens))
+    assert len(ids) == len(reqs), "duplicate trace_id in the row set"
     est = estimate(reqs, a.model)
     print(f"[teacher {a.mode}] model {a.model} effort {a.effort} | {json.dumps(est)}", flush=True)
-    json.dump(cid2tid, open(tdir / f"{a.mode}_ids.json", "w"))
+    json.dump(ids, open(tdir / f"{a.mode}_ids.json", "w"))
     if not a.yes:
         print("dry run only: re-run with --yes to submit (this spends money on the Anthropic API)"); return
     import anthropic
@@ -321,16 +364,17 @@ def main():
         prev = [json.loads(l) for l in open(tdir / f"{a.mode}_raw.jsonl")]
         retry = [r["custom_id"] for r in prev if parse(r, classes) is None and r.get("stop_reason") != "refusal"]
         print(f"retrying {len(retry)} failed rows", flush=True)
-    state = run_batches(client, reqs, tdir / f"{a.mode}_state.json", retry=retry)
-    res = collect(client, state)
+    state = run_batches(client, reqs, ids, tdir / f"{a.mode}_state.json", retry=retry)
+    known = {**state["ids"], **{c: v for c, v in ids.items() if c not in state["ids"]}}
+    res = {c: r for c, r in collect(client, state, classes).items() if c in ids}       # only the rows of this run's selection
     with open(tdir / f"{a.mode}_raw.jsonl", "w") as f:
         for cid, rec in res.items():
-            f.write(json.dumps({"custom_id": cid, "trace_id": cid2tid.get(cid), **rec}) + "\n")
+            f.write(json.dumps({"custom_id": cid, "trace_id": known[cid][0], "efold": known[cid][1], **rec}) + "\n")
     recs = []
     for cid, rec in res.items():
         p = parse(rec, classes)
         if p:
-            recs.append(dict(trace_id=cid2tid[cid], **p))
+            recs.append(dict(trace_id=known[cid][0], efold=known[cid][1], **p))    # efold the answer was generated under
     df = pd.DataFrame(recs)
     u = [r["usage"] for r in res.values() if "usage" in r]
     print(f"[teacher {a.mode}] parsed {len(df)}/{len(reqs)} | refusals {sum(r.get('stop_reason') == 'refusal' for r in res.values())} | "
@@ -338,7 +382,7 @@ def main():
           f"cache_read {sum(x['cache_read'] for x in u)}", flush=True)
     if not len(df):
         return
-    df = df.merge(rows[["trace_id", "question_id", "efold"]], on="trace_id")
+    df = df.merge(rows[["trace_id", "question_id"]], on="trace_id")
     df.to_csv(out / f"teacher_{a.mode}.csv", index=False)
     if a.mode == "eval":
         report_eval(df, train, classes, out)
