@@ -24,8 +24,10 @@ args = ap.parse_args()
 
 tr = pd.read_csv(f"{args.data}/train.csv"); te = pd.read_csv(f"{args.data}/test.csv"); tax = pd.read_csv(f"{args.data}/taxonomy_v1.csv")
 classes = sorted(set(tax.id) | {"NONE"}); c2i = {c: i for i, c in enumerate(classes)}; NONE = c2i["NONE"]
-meta = json.load(open(os.path.join(args.val_run, "meta.json")))
-va = make_folds(tr, 5, 42)[meta["fold"]][1]
+folds = make_folds(tr, 5, 42)
+val_runs = [r for r in args.val_run.split(",") if r]
+va_parts = [folds[json.load(open(os.path.join(r, "meta.json")))["fold"]][1] for r in val_runs]
+va = np.concatenate(va_parts)
 
 
 def logsm(s):
@@ -47,9 +49,10 @@ def load_run(run, split, ids):
 
 S_stack = np.load(os.path.join(args.stack, "scores_nested_oof.npy"))
 S_stack_te = np.load(os.path.join(args.stack, "scores_test.npy"))
-Lv, Mv = load_run(args.val_run, "val", tr.trace_id.values[va])
+_vp = [load_run(r, "val", tr.trace_id.values[v]) for r, v in zip(val_runs, va_parts)]
+Lv = np.concatenate([p[0] for p in _vp]); Mv = np.concatenate([p[1] for p in _vp])
 Ls = logsm(S_stack[va])
-y = tr.root_code.values[va]
+y = list(tr.root_code.values[va])
 fac = tr.final_answer_correct.astype(str).str.lower().isin(["true", "1"]).values[va]
 E = np.eye(len(classes))[NONE]
 
