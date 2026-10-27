@@ -29,7 +29,7 @@ nb.cells = [
          "fac = tr.final_answer_correct.astype(str).str.lower().isin(['true','1']).values[va]\n"
          "print(len(tr), len(te), len(classes), 'val rows', len(va))"),
     md("## Training curves"),
-    code("for run in ['f0', 'full']:\n"
+    code("for run in ['f0', 'f1', 'full']:\n"
          "    p = os.path.join(ROOT, 'runs', run, 'train.log')\n"
          "    if os.path.exists(p):\n"
          "        L = [l.split() for l in open(p) if l.startswith('step')]\n"
