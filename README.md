@@ -82,6 +82,7 @@ Local NVIDIA GB10 (128 GB unified, bf16) instead of Kaggle T4s.
 |---|---|---|
 | `submissions/sub04_vlm_full_blend.csv` | sub03 stack + 0.25 x VLM (full-data run) + 0.25 MATCH gate | 0.65700 (rank 75/259) |
 | `submissions/sub05_vlm_ens2_blend.csv` | same blend, VLM = mean log-probs of the full-data and fold-0 runs | 0.66316 (rank 74/259) |
+| `submissions/sub06_vlm_ens3_blend.csv` | VLM = mean of full-data, fold-0 and fold-1 runs; w=0.22, g=0.20 fitted on 600 held-out rows (fold 0+1: stack 0.595 -> blend 0.609) | 0.66566 (rank 73/259) |
 
 Finding: the fine-tuned 8B reads most workings well (generated MATCH 87% accurate) but its diagnosis on wrong-answer rows is weak
 and over-confident (top-1 52%, mean max prob 0.78); 1,500 labels are not enough for the 75-way diagnosis. The leaders (0.83) are most likely
