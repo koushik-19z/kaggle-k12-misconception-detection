@@ -14,6 +14,7 @@ from transformers import AutoProcessor, Qwen3VLForConditionalGeneration, get_cos
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import vlm_data
 from vlm_data import load_frames, build_hints, hint_text, messages, fast_patch_embed
 from common import make_folds
 
@@ -29,9 +30,12 @@ ap.add_argument("--accum", type=int, default=8)
 ap.add_argument("--head_w", type=float, default=1.0)
 ap.add_argument("--seed", type=int, default=42)
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--max_side", type=int, default=1024, help="longest side of the student photo in px")
+ap.add_argument("--vision_lora", action="store_true", help="also adapt the vision tower and patch merger")
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
+vlm_data.MAX_SIDE = args.max_side  # handwriting needs resolution; gen/infer read this back from meta.json
 
 tr, te, tax, classes, names = load_frames()
 c2i = {c: i for i, c in enumerate(classes)}
@@ -48,8 +52,10 @@ proc.tokenizer.padding_side = "right"
 model = Qwen3VLForConditionalGeneration.from_pretrained(args.model, dtype=torch.bfloat16, attn_implementation="sdpa").cuda()
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 model.enable_input_require_grads()
-lcfg = LoraConfig(r=args.rank, lora_alpha=2 * args.rank, lora_dropout=0.05,
-                  target_modules=r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)")
+tm = r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)"
+if args.vision_lora:  # patch_embed stays out: it is the Conv3d replaced by fast_patch_embed
+    tm += r"|.*visual\.(blocks\.\d+\.(attn\.(qkv|proj)|mlp\.linear_fc[12])|merger\.linear_fc[12])"
+lcfg = LoraConfig(r=args.rank, lora_alpha=2 * args.rank, lora_dropout=0.05, target_modules=tm)
 fast_patch_embed(model)
 model = get_peft_model(model, lcfg)
 model.print_trainable_parameters()

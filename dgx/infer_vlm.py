@@ -14,6 +14,7 @@ from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import vlm_data
 from vlm_data import load_frames, build_hints, hint_text, messages, fast_patch_embed
 from common import make_folds, map3, top3_from_proba
 
@@ -27,6 +28,7 @@ ap.add_argument("--shard", default="0/1")
 ap.add_argument("--gen_csv", default="", help="skip generation; use texts from gen_vllm.py")
 args = ap.parse_args()
 meta = json.load(open(os.path.join(args.run, "meta.json")))
+vlm_data.MAX_SIDE = meta["args"].get("max_side", 1024)
 margs = meta["args"]
 
 tr, te, tax, classes, names = load_frames()

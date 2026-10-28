@@ -9,6 +9,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import vlm_data
 from vlm_data import load_frames, build_hints, hint_text, messages
 from common import make_folds
 
@@ -24,6 +25,7 @@ if __name__ == "__main__":
     from transformers import AutoProcessor
 
     meta = json.load(open(os.path.join(args.run, "meta.json")))
+    vlm_data.MAX_SIDE = meta["args"].get("max_side", 1024)
     tr, te, tax, classes, names = load_frames()
     folds = make_folds(tr, 5, 42)
     if args.split == "val":

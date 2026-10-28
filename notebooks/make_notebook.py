@@ -49,6 +49,36 @@ nb.cells = [
          "print(grid.pivot(index='w', columns='g', values='map3').round(4).to_string())"),
     md("## Generated text example (held-out row)"),
     code("print(gen.iloc[3][:900])"),
+    md("## What the public leaderboard said about each idea\n\n"
+       "Every row below is the same 300 held-out rows for tuning and the same 3,498 test rows for scoring.\n\n"
+       "| submission | idea | held-out | public LB |\n|---|---|---|---|\n"
+       "| sub03 | CPU stack only | 0.6233 | 0.62266 |\n"
+       "| sub04 | + 8B diagnoser (full data) | 0.6522 | 0.65700 |\n"
+       "| sub05 | 2-model average | — | 0.66316 |\n"
+       "| sub06 | 3-model average, w=0.22 | 0.6090 | **0.66566** |\n"
+       "| sub07 | same, w=0.35 | — | 0.66533 |\n"
+       "| sub08 | same, w=0.50 | — | 0.66050 |\n"
+       "| sub09 | 1536 px + vision-tower LoRA | 0.6589 | 0.65066 |\n"
+       "| sub10 | 4-model average incl. high-res | 0.6244 | 0.66566 |\n\n"
+       "Two negative results worth keeping: raising the VLM weight above ~0.25 hurts (sub07/08), and the "
+       "high-resolution recipe improved the *reading* of the photo (answer check 0.873 -> 0.887) yet scored "
+       "**lower** on the test set (sub09) — its +0.007 on 300 held-out rows was noise. Resolution was not the "
+       "bottleneck; the 76-way diagnosis is."),
+    md("## Off-the-shelf 32B with question-level retrieval few-shot (no fine-tuning)\n\n"
+       "`dgx/gen_32b.py`: Qwen3-VL-32B-FP8, the gold annotations of labelled rows sharing the *same question* "
+       "placed in the prompt, 5 samples voted. On held-out rows it reached top-1 0.400 / MAP@3 0.475 — below the "
+       "fine-tuned 8B (0.553) and the stack (0.623), at 40 s/row. Matches the host's published range for "
+       "open-weight models used off the shelf (45-59% top-1) versus 73% for the best frontier model."),
+    code("p = f'{ROOT}/runs/q32_f0/val_codes.csv'\n"
+         "if os.path.exists(p):\n"
+         "    q = pd.read_csv(p); g = tr.set_index('trace_id').root_code\n"
+         "    hit = (q.c1.values == g.loc[q.trace_id].values)\n"
+         "    print('rows %d | top-1 %.3f | top-3 coverage %.3f' % (len(q), hit.mean(),\n"
+         "          np.mean([gg in r for gg, r in zip(g.loc[q.trace_id].values, q[['c1','c2','c3']].values.tolist())])))\n"
+         "    print(q.gen.iloc[0][-400:])"),
+    md("## Fine-tuned 32B (fold 0, 1 epoch, 22.6 s/it)"),
+    code("p = f'{ROOT}/runs/q32ft_blend.log'\n"
+         "print(open(p).read()[-700:] if os.path.exists(p) else 'still training')"),
     md("## Submissions built from these runs"),
     code("for f in sorted(os.listdir(f'{ROOT}/repo/submissions')):\n"
          "    if f.endswith('_report.json'):\n"

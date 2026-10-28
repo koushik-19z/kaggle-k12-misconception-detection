@@ -19,6 +19,8 @@ ap.add_argument("--val_run", required=True)
 ap.add_argument("--test_run", default="")
 ap.add_argument("--stack", required=True)
 ap.add_argument("--out", default="")
+ap.add_argument("--w", type=float, default=-1.0, help="override the fitted VLM weight")
+ap.add_argument("--g", type=float, default=-1.0, help="override the fitted MATCH gate")
 ap.add_argument("--data", default=os.path.expanduser("~/Desktop/competitions/k12-misconception/data/competition_data"))
 args = ap.parse_args()
 
@@ -77,6 +79,10 @@ for w in np.round(np.arange(0.0, 1.01, 0.05), 2):
 # smooth choice: average the parameters of all grid points within 0.003 of the best (less noisy on 300 rows)
 near = [(w, g) for w, g, sc in grid if sc >= best[2] - 0.003]
 w_s, g_s = float(np.mean([a for a, _ in near])), float(np.mean([b for _, b in near]))
+if args.w >= 0:
+    w_s = args.w
+if args.g >= 0:
+    g_s = args.g
 sv = score(Lv, Ls, Mv, w_s, g_s)
 hit = np.array([m3(sv[i:i + 1], y[i:i + 1]) for i in range(len(y))])
 print(f"best grid w={best[0]} g={best[1]} MAP@3 {best[2]:.4f} | smoothed w={w_s:.3f} g={g_s:.2f} MAP@3 {m3(sv, y):.4f} "
